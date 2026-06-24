@@ -1,6 +1,7 @@
 'use strict';
 
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const { spawn } = require('child_process');
 const Groq = require('groq-sdk');
@@ -12,6 +13,13 @@ let sessionStartTime = null;
 let recordingProcess = null;
 let available = false;
 let retryCount = 0;
+// Tracks consecutive non-rate-limit transcription failures so we can escalate a
+// persistent outage to the UI instead of silently looping forever (AUDIT H4).
+let consecutiveSttErrors = 0;
+// Writable directory for the transient capture WAV. Defaults to the OS temp dir
+// so the worker never tries to write inside a read-only packaged app bundle.
+// The parent process overrides this with app.getPath('temp') on init.
+let tempDir = os.tmpdir();
 
 function log(level, message, data) {
   try {
@@ -23,6 +31,9 @@ function log(level, message, data) {
 
 function initialize(config) {
   try {
+    if (config.tempDir) {
+      tempDir = config.tempDir;
+    }
     if (!config.groqKeys || config.groqKeys.length === 0) {
       available = false;
       process.send({ type: 'init-result', available: false, reason: 'Missing GROQ_API_KEY' });
@@ -54,7 +65,9 @@ function cleanup() {
 async function runRecordingLoop() {
   if (!isRecording) return;
 
-  const tempWavPath = path.join(__dirname, 'temp_audio.wav');
+  // Unique filename per capture in a writable dir, so overlapping/retried loops
+  // can't collide and so this works inside a read-only packaged app bundle.
+  const tempWavPath = path.join(tempDir, `opencluely_${process.pid}_${Date.now()}.wav`);
   const isWindows = process.platform === 'win32';
   const cmd = 'sox';
   let args = [];
@@ -82,7 +95,10 @@ async function runRecordingLoop() {
   recordingProcess.on('close', async (code) => {
     recordingProcess = null;
 
-    if (!isRecording) return;
+    if (!isRecording) {
+      try { fs.unlinkSync(tempWavPath); } catch (_) {}
+      return;
+    }
 
     if (code !== 0 && code !== null) {
       log('warn', `sox exited with code ${code}`);
@@ -102,6 +118,10 @@ async function runRecordingLoop() {
             model: 'whisper-large-v3-turbo',
             response_format: 'text',
             language: 'en'
+          }, {
+            // Bound the request so a hung connection can't wedge the serial
+            // recording loop forever (AUDIT M9).
+            timeout: 60000
           });
 
           if (transcription && transcription.trim().length > 0) {
@@ -109,18 +129,32 @@ async function runRecordingLoop() {
             log('info', 'Final transcription', { text: transcription.trim(), sessionDuration: `${dur}ms` });
             process.send({ type: 'transcription', text: transcription.trim() });
           }
+          // A completed transcription request (even an empty result) means STT
+          // is healthy again — clear the failure streak.
+          consecutiveSttErrors = 0;
         }
       }
     } catch (err) {
       log('error', 'Groq transcription failed', { error: err.message });
 
-      // If we hit a rate limit, rotate to the next key automatically
+      // If we hit a rate limit, rotate to the next key automatically. Rate limits
+      // are transient, so they don't count toward the outage streak.
       if (err.status === 429 || (err.message && err.message.includes('429'))) {
         currentClientIndex = (currentClientIndex + 1) % groqClients.length;
         log('warn', `Rate limit hit! Rotating to API Key Index ${currentClientIndex}`);
+      } else {
+        consecutiveSttErrors++;
+        if (consecutiveSttErrors >= 3) {
+          // Persistent failure (bad key, network down, model gone): tell the
+          // service so the UI can show a "not transcribing" state.
+          process.send({ type: 'error', error: `Transcription failing: ${err.message}` });
+        }
       }
 
       // We don't stop recording on API error, we just keep looping unless it's fatal
+    } finally {
+      // Always remove the transient capture file so the temp dir doesn't grow.
+      try { fs.unlinkSync(tempWavPath); } catch (_) {}
     }
 
     // Loop!

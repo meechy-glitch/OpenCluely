@@ -1,16 +1,16 @@
 /**
- * speech.service.js — Thin IPC wrapper that delegates all Azure Speech SDK
- * work to speech-worker.js (a forked child process).
+ * speech.service.js — Thin IPC wrapper that delegates all speech-to-text work
+ * to speech-worker.js (a forked child process) which records via `sox` and
+ * transcribes via Groq Whisper.
  *
- * Why:  The Azure Speech SDK's native networking uses a TLS stack that
- *       conflicts with Electron/Chromium's boringssl, producing
- *       CERTIFICATE_VERIFY_FAILED errors and crashing the app on Alt+R.
- *       By running the SDK in a pure Node child process we avoid
- *       Chromium's socket layer entirely.
+ * Why a child process: running transcription in a pure Node process keeps the
+ * audio capture/upload loop off Electron's main thread and isolates its native
+ * networking from Chromium's socket/TLS stack.
  */
 
 const { fork } = require('child_process');
 const path = require('path');
+const { app } = require('electron');
 const { EventEmitter } = require('events');
 const logger = require('../core/logger').createServiceLogger('SPEECH');
 const config = require('../core/config');
@@ -61,7 +61,15 @@ class SpeechService extends EventEmitter {
       this.worker.on('exit', (code, signal) => {
         logger.warn('Speech worker exited', { code, signal });
         this._workerReady = false;
+
+        // If we were recording when the worker died, tell everyone so the UI
+        // indicator can't get stuck "on" with no audio flowing (AUDIT M6).
+        const wasRecording = this.isRecording;
         this.isRecording = false;
+        if (wasRecording) {
+          this._wantRecording = true; // remember intent for auto-resume
+          this.emit('recording-stopped');
+        }
 
         // Auto-restart the worker after a short delay (unless the app is quitting)
         if (!this._shuttingDown) {
@@ -88,10 +96,20 @@ class SpeechService extends EventEmitter {
       const groqKeyRaw = process.env.GROQ_API_KEY || '';
       const groqKeys = groqKeyRaw.split(',').map(k => k.trim()).filter(k => k);
 
+      // Resolve a writable temp dir for the worker's capture WAV. app.getPath
+      // requires Electron's app to be available; fall back gracefully if not.
+      let tempDir;
+      try {
+        tempDir = app && typeof app.getPath === 'function' ? app.getPath('temp') : undefined;
+      } catch (e) {
+        tempDir = undefined;
+      }
+
       this.worker.send({
         type: 'init',
         config: {
-          groqKeys
+          groqKeys,
+          tempDir
         }
       });
 
@@ -125,8 +143,14 @@ class SpeechService extends EventEmitter {
         this.available = !!msg.available;
         this._workerReady = true;
         if (msg.available) {
-          logger.info('Azure Speech service initialized in worker');
-          this.emit('status', 'Azure Speech Services ready');
+          logger.info('Speech service initialized in worker');
+          this.emit('status', 'Speech recognition ready');
+          // If the worker had crashed mid-session, resume recording (AUDIT M6).
+          if (this._wantRecording && !this.isRecording) {
+            this._wantRecording = false;
+            logger.info('Auto-resuming recording after worker restart');
+            this.startRecording();
+          }
         } else {
           logger.warn('Speech service unavailable', { reason: msg.reason });
           this.emit('status', msg.reason || 'Speech recognition unavailable');
@@ -225,6 +249,8 @@ class SpeechService extends EventEmitter {
   }
 
   stopRecording() {
+    // An explicit stop clears any crash-resume intent (AUDIT M6).
+    this._wantRecording = false;
     if (!this.isRecording) return;
     this._sendToWorker({ type: 'stop' });
   }
@@ -236,7 +262,7 @@ class SpeechService extends EventEmitter {
       isInitialized: this.available,
       sessionDuration: this._lastStatus.sessionDuration || 0,
       retryCount: this._lastStatus.retryCount || 0,
-      config: config.get('speech.azure') || {}
+      config: config.get('speech') || {}
     };
   }
 

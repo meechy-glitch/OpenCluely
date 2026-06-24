@@ -3,11 +3,12 @@
   <head>
     <meta charset="UTF-8" />
     <title>Chat</title>
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'none'">
     <link href="./src/styles/common.css" rel="stylesheet" />
-    <!-- Load Font Awesome via link instead of @import to avoid any raw CSS render issues -->
-    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0/css/all.min.css" />
-    <!-- PrismJS theme for syntax highlighting -->
-    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/themes/prism-tomorrow.min.css" />
+    <!-- Font Awesome (vendored locally) -->
+    <link rel="stylesheet" href="vendor/fontawesome/css/all.min.css" />
+    <!-- PrismJS theme for syntax highlighting (vendored locally) -->
+    <link rel="stylesheet" href="vendor/prism/prism-tomorrow.min.css" />
     <style>
       /* Font Awesome now loaded via <link> above */
 
@@ -891,14 +892,13 @@
         </div>
       </div>
     </div>
-    <script src="lib/markdown.js"></script> 
-    <!-- PrismJS core and autoloader for language components -->
-    <script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/prism.min.js"></script>
-    <script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/plugins/autoloader/prism-autoloader.min.js"></script>
-    <script>
-      // Configure Prism autoloader
-      try { if (window.Prism && Prism.plugins && Prism.plugins.autoloader) { Prism.plugins.autoloader.languages_path = 'https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/components/'; } } catch (_) {}
-    </script>
+    <script src="lib/markdown.js"></script>
+    <!-- PrismJS core + language components (vendored locally; no runtime CDN autoloader) -->
+    <script src="vendor/prism/prism.js"></script>
+    <script src="vendor/prism/components/prism-c.min.js"></script>
+    <script src="vendor/prism/components/prism-cpp.min.js"></script>
+    <script src="vendor/prism/components/prism-python.min.js"></script>
+    <script src="vendor/prism/components/prism-java.min.js"></script>
     <script>
       // Use electronAPI from preload script instead of direct require
       const whysperAPI = window.electronAPI;

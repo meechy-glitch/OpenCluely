@@ -31,6 +31,10 @@ const windowManager = require("./src/managers/window.manager");
 const sessionManager = require("./src/managers/session.manager");
 
 class ApplicationController {
+  // activeSkill is backed by sessionManager so the two can't desync (AUDIT M5).
+  get activeSkill() { return sessionManager.getActiveSkill(); }
+  set activeSkill(skill) { sessionManager.setCurrentSkill(skill); }
+
   constructor() {
     this.isReady = false;
     this.activeSkill = "dsa";
@@ -92,8 +96,9 @@ class ApplicationController {
     });
 
     try {
+      // Restore persisted settings before anything reads them (AUDIT M4).
+      this.loadPersistedSettings();
       this.setupPermissions();
-      this.setupNetworkConfiguration();
 
       // Small delay to ensure desktop/space detection is accurate
       await new Promise((resolve) => setTimeout(resolve, 200));
@@ -117,7 +122,7 @@ class ApplicationController {
         currentDesktop: "detected",
       });
 
-      sessionManager.addEvent("Application started");
+      sessionManager.addConversationEvent({ role: 'system', content: 'Application started', action: 'app_start' });
     } catch (error) {
       logger.error("Application initialization failed", {
         error: error.message,
@@ -126,47 +131,33 @@ class ApplicationController {
     }
   }
 
-  setupNetworkConfiguration() {
-    // Configure session to handle network requests better
-    const ses = session.defaultSession;
-    
-    // Allow HTTPS requests to Google APIs
-    ses.webRequest.onBeforeSendHeaders((details, callback) => {
-      if (details.url.includes('generativelanguage.googleapis.com')) {
-        details.requestHeaders['User-Agent'] = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.6261.156 Safari/537.36';
-      }
-      // Ensure Azure Speech requests use a friendly User-Agent where needed
-      if (details.url.includes('.speech.microsoft.com') || details.url.includes('cognitiveservices.azure.com')) {
-        details.requestHeaders['User-Agent'] = details.requestHeaders['User-Agent'] || 'OpenCluely/1.0 (Electron)';
-      }
-      callback({ requestHeaders: details.requestHeaders });
-    });
-    
-    // Handle certificate verification for known trusted endpoints (best-effort)
-    // NOTE: Azure Speech endpoints no longer need Chromium-level trust bypass
-    // because the SDK now runs in a pure Node.js child process (speech-worker.js).
-    ses.setCertificateVerifyProc((request, callback) => {
-      // Trust Google's generative language API (used for Gemini)
-      if (request.hostname === 'generativelanguage.googleapis.com') {
-        callback(0); // Trust
-        return;
-      }
-
-      // Otherwise, use default verification
-      callback(-2);
-    });
-    
-    logger.debug('Network configuration applied for Gemini API');
-  }
-
   setupPermissions() {
+    // Only our own bundled (file://) windows may request capture permissions,
+    // and only the ones we actually use. Camera is never used, so it's omitted
+    // (AUDIT H6). This blocks any injected/remote content from grabbing mic or
+    // screen even if a renderer were compromised.
+    const allowedPermissions = ["microphone", "display-capture"];
+    const isLocal = (webContents) => {
+      try {
+        const url = (webContents && webContents.getURL && webContents.getURL()) || "";
+        return url.startsWith("file://");
+      } catch (e) {
+        return false;
+      }
+    };
+
     session.defaultSession.setPermissionRequestHandler(
       (webContents, permission, callback) => {
-        const allowedPermissions = ["microphone", "camera", "display-capture"];
-        const granted = allowedPermissions.includes(permission);
-
+        const granted = isLocal(webContents) && allowedPermissions.includes(permission);
         logger.debug("Permission request", { permission, granted });
         callback(granted);
+      }
+    );
+
+    // Keep synchronous permission checks consistent with the request handler.
+    session.defaultSession.setPermissionCheckHandler(
+      (webContents, permission) => {
+        return isLocal(webContents) && allowedPermissions.includes(permission);
       }
     );
   }
@@ -243,8 +234,7 @@ class ApplicationController {
         
         if (fullText.length > 0) {
           try {
-            const sessionHistory = sessionManager.getOptimizedHistory();
-            await this.processTranscriptionWithLLM(fullText, sessionHistory);
+            await this.processTranscriptionWithLLM(fullText);
           } catch (error) {
             logger.error("Failed to process transcription with LLM", {
               error: error.message,
@@ -441,7 +431,7 @@ class ApplicationController {
     });
 
     ipcMain.handle("get-session-history", () => {
-      return sessionManager.getOptimizedHistory();
+      return sessionManager.getConversationHistory();
     });
 
     ipcMain.handle("clear-session-memory", () => {
@@ -468,8 +458,7 @@ class ApplicationController {
       // Process typed message with LLM in the same way as transcribed text
       setTimeout(async () => {
         try {
-          const sessionHistory = sessionManager.getOptimizedHistory();
-          await this.processTranscriptionWithLLM(text, sessionHistory);
+          await this.processTranscriptionWithLLM(text);
         } catch (error) {
           logger.error("Failed to process chat message with LLM", {
             error: error.message,
@@ -594,12 +583,12 @@ class ApplicationController {
 
     ipcMain.handle("close-window", (event) => {
       const webContents = event.sender;
-      const window = windowManager.windows.forEach((win, type) => {
+      for (const [, win] of windowManager.windows) {
         if (win.webContents === webContents) {
           win.hide();
-          return true;
+          break;
         }
-      });
+      }
       return { success: true };
     });
 
@@ -841,16 +830,26 @@ class ApplicationController {
     const startTime = Date.now();
 
     try {
-      // Temporarily hide all windows so native dropdowns and the app are not in the screenshot
+      // Temporarily hide all windows so native dropdowns and the app are not in
+      // the screenshot. Await each window's actual 'hide' event instead of a
+      // blind delay, so the overlay can't leak into the capture on a slow
+      // compositor (AUDIT M1). Fall back to a short timeout per window.
+      const hidePromises = [];
       windowManager.windows.forEach(win => {
         if (!win.isDestroyed() && win.isVisible()) {
-          win.hide();
           win._wasVisible = true;
+          hidePromises.push(new Promise(resolve => {
+            let settled = false;
+            const done = () => { if (!settled) { settled = true; resolve(); } };
+            win.once('hide', done);
+            setTimeout(done, 400); // safety net if 'hide' doesn't fire
+            win.hide();
+          }));
         }
       });
-
-      // Small delay for OS to process the hides and destroy floating native dropdowns
-      await new Promise(resolve => setTimeout(resolve, 150));
+      await Promise.all(hidePromises);
+      // Brief extra settle for native (non-BrowserWindow) dropdowns the OS draws.
+      await new Promise(resolve => setTimeout(resolve, 50));
 
       const capture = await captureService.captureAndProcess();
 
@@ -870,9 +869,8 @@ class ApplicationController {
         return;
       }
 
-      // Use image directly with LLM and active skill; do not send chat messages here
-      const sessionHistory = sessionManager.getOptimizedHistory();
-
+      // Use image directly with LLM and active skill; do not send chat messages here.
+      // (Conversation context is pulled from sessionManager inside the service.)
       const skillsRequiringProgrammingLanguage = ['dsa'];
       const needsProgrammingLanguage = skillsRequiringProgrammingLanguage.includes(this.activeSkill);
 
@@ -881,7 +879,7 @@ class ApplicationController {
         capture.imageBuffer,
         capture.mimeType || 'image/png',
         this.activeSkill,
-        sessionHistory.recent,
+        [],
         needsProgrammingLanguage ? lang : null
       );
 
@@ -930,66 +928,7 @@ class ApplicationController {
     }
   }
 
-  async processWithLLM(text, sessionHistory) {
-    try {
-      // Add user input to session memory
-      sessionManager.addUserInput(text, 'llm_input');
-
-      // Check if current skill needs programming language context
-      const skillsRequiringProgrammingLanguage = ['dsa'];
-      const needsProgrammingLanguage = skillsRequiringProgrammingLanguage.includes(this.activeSkill);
-      
-      const llmResult = await llmService.processTextWithSkill(
-        text,
-        this.activeSkill,
-        sessionHistory.recent,
-        needsProgrammingLanguage ? this.codingLanguage : null
-      );
-
-      logger.info("LLM processing completed, showing response", {
-        responseLength: llmResult.response.length,
-        skill: this.activeSkill,
-        programmingLanguage: needsProgrammingLanguage ? this.codingLanguage : 'not applicable',
-        processingTime: llmResult.metadata.processingTime,
-        responsePreview: llmResult.response.substring(0, 200) + "...",
-      });
-
-      // Add LLM response to session memory
-      sessionManager.addModelResponse(llmResult.response, {
-        skill: this.activeSkill,
-        processingTime: llmResult.metadata.processingTime,
-        usedFallback: llmResult.metadata.usedFallback,
-      });
-
-      windowManager.showLLMResponse(llmResult.response, {
-        skill: this.activeSkill,
-        processingTime: llmResult.metadata.processingTime,
-        usedFallback: llmResult.metadata.usedFallback,
-      });
-
-      this.broadcastLLMSuccess(llmResult);
-    } catch (error) {
-      logger.error("LLM processing failed", {
-        error: error.message,
-        skill: this.activeSkill,
-      });
-
-      windowManager.hideLLMResponse();
-      sessionManager.addConversationEvent({
-        role: 'system',
-        content: `LLM processing failed: ${error.message}`,
-        action: 'llm_error',
-        metadata: {
-          error: error.message,
-          skill: this.activeSkill
-        }
-      });
-
-      this.broadcastLLMError(error.message);
-    }
-  }
-
-  async processTranscriptionWithLLM(text, sessionHistory) {
+  async processTranscriptionWithLLM(text) {
     try {
       // Validate input text
       if (!text || typeof text !== 'string' || text.trim().length === 0) {
@@ -1021,7 +960,7 @@ class ApplicationController {
       const llmResult = await llmService.processTranscriptionWithIntelligentResponse(
         cleanText,
         this.activeSkill,
-        sessionHistory.recent,
+        [],
         needsProgrammingLanguage ? this.codingLanguage : null
       );
 
@@ -1242,10 +1181,42 @@ class ApplicationController {
     }
   }
 
+  _settingsFilePath() {
+    const path = require("path");
+    return path.join(config.get("app.dataDir"), "settings.json");
+  }
+
   persistSettings(settings) {
-    // You can extend this to save to a file or database
-    // For now, we'll just keep them in memory
-    logger.debug("Settings persisted", settings);
+    // Persist settings to disk so they survive restarts (AUDIT M4).
+    try {
+      const fs = require("fs");
+      const path = require("path");
+      const file = this._settingsFilePath();
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      const current = fs.existsSync(file)
+        ? JSON.parse(fs.readFileSync(file, "utf8"))
+        : {};
+      const merged = { ...current, ...settings };
+      fs.writeFileSync(file, JSON.stringify(merged, null, 2));
+      logger.debug("Settings persisted to disk", { file });
+    } catch (error) {
+      logger.error("Failed to persist settings", { error: error.message });
+    }
+  }
+
+  loadPersistedSettings() {
+    try {
+      const fs = require("fs");
+      const file = this._settingsFilePath();
+      if (!fs.existsSync(file)) return;
+      const saved = JSON.parse(fs.readFileSync(file, "utf8"));
+      if (saved.codingLanguage) this.codingLanguage = saved.codingLanguage;
+      if (saved.activeSkill) this.activeSkill = saved.activeSkill;
+      if (saved.appIcon || saved.selectedIcon) this.appIcon = saved.appIcon || saved.selectedIcon;
+      logger.info("Loaded persisted settings", { file, ...saved });
+    } catch (error) {
+      logger.error("Failed to load persisted settings", { error: error.message });
+    }
   }
 
   updateAppIcon(iconKey) {

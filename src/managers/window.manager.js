@@ -523,8 +523,14 @@ class WindowManager {
       logger.debug('Content protection not supported on this platform');
     }
     
-    // More aggressive event listeners to maintain always-on-top behavior
+    // Event listeners to maintain always-on-top behavior. Coalesced via a
+    // debounce so a burst of events doesn't trigger a flurry of native calls
+    // (AUDIT L6).
+    let lastEnforce = 0;
     const enforceAlwaysOnTop = () => {
+      const now = Date.now();
+      if (now - lastEnforce < this.enforceDebounceMs) return;
+      lastEnforce = now;
       if (!window.isDestroyed()) {
         try {
           if (process.platform === 'darwin') {
@@ -543,35 +549,21 @@ class WindowManager {
         }
       }
     };
-    
-    // Event-based enforcement
-    window.on('blur', () => {
-      setTimeout(enforceAlwaysOnTop, 50);
-      setTimeout(enforceAlwaysOnTop, 200);
-      setTimeout(enforceAlwaysOnTop, 500);
-    });
-    
-    window.on('show', () => {
-      setTimeout(enforceAlwaysOnTop, 50);
-      setTimeout(enforceAlwaysOnTop, 200);
-    });
-    
-    window.on('focus', () => {
-      setTimeout(enforceAlwaysOnTop, 50);
-    });
-    
-    window.on('restore', () => {
-      setTimeout(enforceAlwaysOnTop, 50);
-    });
-    
-    // Periodic enforcement every 3 seconds (more frequent)
+
+    // Event-based enforcement (single call each; debounce above coalesces bursts)
+    window.on('blur', () => enforceAlwaysOnTop());
+    window.on('show', () => enforceAlwaysOnTop());
+    window.on('focus', () => enforceAlwaysOnTop());
+    window.on('restore', () => enforceAlwaysOnTop());
+
+    // Periodic enforcement (every 10s instead of 3s to reduce idle wakeups)
     const periodicEnforcement = setInterval(() => {
       if (window.isDestroyed()) {
         clearInterval(periodicEnforcement);
         return;
       }
       enforceAlwaysOnTop();
-    }, 3000);
+    }, 10000);
     
     logger.debug('Applied enhanced stealth measures with aggressive always-on-top', {
       type,
@@ -835,17 +827,48 @@ class WindowManager {
       });
 
       const wasSharing = this.isScreenBeingShared;
-      
-      if (wasSharing !== this.isScreenBeingShared) {
-        if (this.isScreenBeingShared) {
+      // Actually derive the current state from the sources (the previous code
+      // compared the flag to itself, so this branch never fired — AUDIT H1).
+      const sharingNow = this._detectSharingFromSources(sources);
+
+      if (wasSharing !== sharingNow) {
+        if (sharingNow) {
+          // Remember visibility before we hide, so restore works on stop.
+          this.wasVisibleBeforeSharing = this.isVisible;
+          this.isScreenBeingShared = true;
           this.handleScreenSharingStarted();
         } else {
+          this.isScreenBeingShared = false;
           this.handleScreenSharingStopped();
         }
       }
     } catch (error) {
       logger.debug('Screen sharing detection error', { error: error.message });
     }
+  }
+
+  /**
+   * Best-effort detection of an active screen share/recording.
+   *
+   * NOTE: there is no portable, reliable OS API to know "someone is capturing my
+   * screen right now". This heuristic matches the capture windows of common
+   * conferencing apps. The real defense against the overlay leaking into a share
+   * is setContentProtection(true) (applied per-window in applyStealthMeasures);
+   * this auto-hide is an additional best-effort layer, and the manual
+   * Cmd/Ctrl+Shift+V toggle is the guaranteed control.
+   */
+  _detectSharingFromSources(sources) {
+    if (!Array.isArray(sources)) return false;
+    const needles = [
+      'zoom', 'zoom meeting', 'zoom share',
+      'google meet', 'meet - ', 'microsoft teams', 'teams meeting',
+      'webex', 'screen sharing', 'is sharing your screen',
+      'you are sharing', 'slack huddle', 'discord'
+    ];
+    return sources.some(s => {
+      const name = (s && s.name ? String(s.name) : '').toLowerCase();
+      return needles.some(n => name.includes(n));
+    });
   }
 
   startScreenSharingMode() {

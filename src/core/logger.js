@@ -33,18 +33,21 @@ class Logger {
           ),
           stderrLevels: ['error', 'warn']
         }),
+        // Persist only warnings and above to disk. Info-level logs include
+        // transcript/answer previews; keeping those off disk avoids retaining
+        // interview content in rotating files (AUDIT L7). Console still shows info.
         new DailyRotateFile({
           filename: path.join(this.logDir, 'application-%DATE%.log'),
           datePattern: 'YYYY-MM-DD',
           maxSize: '20m',
-          maxFiles: '14d',
-          level: 'info'
+          maxFiles: '3d',
+          level: 'warn'
         }),
         new DailyRotateFile({
           filename: path.join(this.logDir, 'error-%DATE%.log'),
           datePattern: 'YYYY-MM-DD',
           maxSize: '20m',
-          maxFiles: '30d',
+          maxFiles: '7d',
           level: 'error'
         })
       ],

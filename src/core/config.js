@@ -41,7 +41,14 @@ class ConfigManager {
       llm: {
         groq: {
           model: 'llama-3.1-8b-instant',
-          visionModel: 'llama-4-scout-17b-16e-instruct',
+          visionModel: 'meta-llama/llama-4-scout-17b-16e-instruct',
+          // Model rotation pools (each has independent rate limits on Groq).
+          // Vision ids must use the fully-qualified `meta-llama/...` form; the
+          // bare id is not a valid Groq model (AUDIT H2).
+          models: {
+            text: ['llama-3.1-8b-instant', 'llama3-8b-8192', 'gemma2-9b-it', 'llama-3.3-70b-versatile'],
+            vision: ['meta-llama/llama-4-scout-17b-16e-instruct']
+          },
           maxRetries: 5,
           timeout: 60000,
           fallbackEnabled: true,
@@ -54,12 +61,8 @@ class ConfigManager {
       },
 
       speech: {
-        azure: {
-          language: 'en-US',
-          enableDictation: true,
-          enableAudioLogging: false,
-          outputFormat: 'detailed'
-        }
+        // Transcription runs in speech-worker.js via Groq Whisper. No Azure config.
+        language: 'en-US'
       },
 
       session: {

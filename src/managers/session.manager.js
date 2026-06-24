@@ -58,6 +58,19 @@ class SessionManager {
   }
 
   /**
+   * The session manager is the single source of truth for the active skill
+   * (AUDIT M5). getActiveSkill reads it; setCurrentSkill sets it quietly (no
+   * skill-change event); setActiveSkill sets it AND records a change event.
+   */
+  getActiveSkill() {
+    return this.currentSkill;
+  }
+
+  setCurrentSkill(skill) {
+    if (skill) this.currentSkill = skill;
+  }
+
+  /**
    * Set the current active skill
    */
   setActiveSkill(skill) {
@@ -274,39 +287,13 @@ class SessionManager {
     };
   }
 
-  addEvent(action, details = {}) {
-    const event = this.createEvent(action, details);
-    this.sessionMemory.push(event);
-    
-    logger.debug('Session event added', {
-      action,
-      eventId: event.id,
-      totalEvents: this.sessionMemory.length
-    });
-
-    this.performMaintenanceIfNeeded();
-    return event.id;
-  }
-
-  createEvent(action, details) {
-    return {
-      id: this.generateEventId(),
-      timestamp: new Date().toISOString(),
-      action,
-      category: this.categorizeAction(action),
-      primaryContent: this.extractPrimaryContent(action, details),
-      metadata: this.extractMetadata(action, details),
-      contextSummary: this.generateContextSummary(action, details)
-    };
-  }
-
   generateEventId() {
     return `${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
   }
 
   categorizeAction(action) {
     const actionLower = (action || '').toLowerCase();
-    
+
     if (actionLower.includes('screenshot') || actionLower.includes('ocr')) {
       return 'capture';
     }
@@ -319,35 +306,8 @@ class SessionManager {
     if (actionLower.includes('skill') || actionLower.includes('switch')) {
       return 'navigation';
     }
-    
+
     return 'system';
-  }
-
-  extractPrimaryContent(action, details) {
-    if (details.text && typeof details.text === 'string') {
-      return details.text.substring(0, 200);
-    }
-    if (details.response && typeof details.response === 'string') {
-      return details.response.substring(0, 200);
-    }
-    if (details.preview && typeof details.preview === 'string') {
-      return details.preview;
-    }
-    
-    return null;
-  }
-
-  extractMetadata(action, details) {
-    const metadata = {};
-    
-    const metadataFields = ['skill', 'duration', 'size', 'textLength', 'processingTime'];
-    metadataFields.forEach(field => {
-      if (details[field] !== undefined) {
-        metadata[field] = details[field];
-      }
-    });
-    
-    return Object.keys(metadata).length > 0 ? metadata : null;
   }
 
   generateContextSummary(action, details) {
@@ -486,109 +446,25 @@ class SessionManager {
 
   compressOldEvents() {
     const cutoffTime = Date.now() - (2 * 60 * 60 * 1000); // 2 hours
-    
+
     this.sessionMemory = this.sessionMemory.map(event => {
       const eventTime = new Date(event.timestamp).getTime();
-      
-      if (eventTime < cutoffTime && event.primaryContent && event.primaryContent.length > 100) {
+
+      // Compress old conversation content (the unified `content` field). Skip
+      // initialization skill prompts (still needed verbatim by getSkillContext)
+      // and anything already compressed (AUDIT M3).
+      const isInit = event.metadata && event.metadata.isInitialization;
+      if (eventTime < cutoffTime && !isInit && !event.compressed &&
+          typeof event.content === 'string' && event.content.length > 200) {
         return {
           ...event,
-          primaryContent: event.primaryContent.substring(0, 100) + '...[compressed]',
+          content: event.content.substring(0, 200) + '…[compressed]',
           compressed: true
         };
       }
-      
+
       return event;
     });
-  }
-
-  getOptimizedHistory() {
-    const recent = this.getRecentEvents(10);
-    const important = this.getImportantEvents(5);
-    const summary = this.generateSessionSummary();
-    
-    return {
-      recent,
-      important,
-      summary,
-      totalEvents: this.sessionMemory.length
-    };
-  }
-
-  getRecentEvents(count = 10) {
-    return this.sessionMemory
-      .slice(-count)
-      .map(event => ({
-        timestamp: event.timestamp,
-        action: event.action,
-        category: event.category,
-        summary: event.contextSummary,
-        metadata: event.metadata
-      }));
-  }
-
-  getImportantEvents(count = 5) {
-    return this.sessionMemory
-      .filter(event => ['capture', 'llm'].includes(event.category))
-      .slice(-count)
-      .map(event => ({
-        timestamp: event.timestamp,
-        category: event.category,
-        summary: event.contextSummary,
-        content: event.primaryContent?.substring(0, 150) || null
-      }));
-  }
-
-  generateSessionSummary() {
-    const categoryStats = this.getCategoryStatistics();
-    const timeSpan = this.getSessionTimeSpan();
-    const primaryActivities = this.getPrimaryActivities();
-    
-    return {
-      duration: timeSpan,
-      activities: categoryStats,
-      focus: primaryActivities,
-      eventCount: this.sessionMemory.length
-    };
-  }
-
-  getCategoryStatistics() {
-    const stats = {};
-    
-    this.sessionMemory.forEach(event => {
-      stats[event.category] = (stats[event.category] || 0) + 1;
-    });
-    
-    return stats;
-  }
-
-  getSessionTimeSpan() {
-    if (this.sessionMemory.length === 0) return null;
-    
-    const timestamps = this.sessionMemory.map(e => new Date(e.timestamp).getTime());
-    const start = Math.min(...timestamps);
-    const end = Math.max(...timestamps);
-    
-    return {
-      start: new Date(start).toISOString(),
-      end: new Date(end).toISOString(),
-      durationMs: end - start
-    };
-  }
-
-  getPrimaryActivities() {
-    const activities = {};
-    
-    this.sessionMemory.forEach(event => {
-      if (event.metadata?.skill) {
-        activities[event.metadata.skill] = (activities[event.metadata.skill] || 0) + 1;
-      }
-    });
-    
-    return Object.entries(activities)
-      .sort(([,a], [,b]) => b - a)
-      .slice(0, 3)
-      .map(([skill, count]) => ({ skill, count }));
   }
 
   clear() {

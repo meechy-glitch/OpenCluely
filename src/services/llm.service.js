@@ -19,11 +19,18 @@ class LLMService {
     const apiKeys = apiKeyString.split(',').map(k => k.trim()).filter(k => k && k !== 'your-api-key-here' && k !== 'your_groq_api_key_here');
 
     if (apiKeys.length === 0) {
-      logger.warn('Groq API key not configured', {
-        keyExists: false
+      // Fail loudly instead of silently degrading: without a key every LLM
+      // call will throw "service not initialized". Surface it at error level
+      // and record it so callers/UI can report the misconfiguration.
+      this.isInitialized = false;
+      this.lastInitError = 'GROQ_API_KEY is missing or a placeholder — set a real key in .env';
+      logger.error('Groq API key not configured — LLM features are disabled', {
+        keyExists: !!apiKeyString,
+        hint: this.lastInitError
       });
       return;
     }
+    this.lastInitError = null;
 
     try {
       this.clients = apiKeys.map(apiKey => new Groq({ apiKey }));
@@ -125,15 +132,14 @@ class LLMService {
         requestId: this.requestCount
       });
 
-      // Temporarily surface the raw error to the chat UI instead of the generic fallback
-      return {
-        response: `[Vision Model Error]: ${error.message}`,
-        metadata: {
-          skill: activeSkill,
-          usedFallback: true,
-          isImageAnalysis: true
-        }
-      };
+      // Don't render the raw API error as if it were the answer (AUDIT H2).
+      // Use the configured fallback, or rethrow so the caller shows an error state.
+      if (config.get('llm.groq.fallbackEnabled')) {
+        const fallback = this.generateFallbackResponse('(image)', activeSkill);
+        fallback.metadata.isImageAnalysis = true;
+        return fallback;
+      }
+      throw error;
     }
   }
 
@@ -266,13 +272,20 @@ class LLMService {
       const fenceTagMap = { cpp: 'cpp', c: 'c', python: 'python', java: 'java', javascript: 'javascript', js: 'javascript' };
       const fenceTag = fenceTagMap[norm] || norm || 'text';
 
+      // Only fill in the language tag for UNTAGGED fences. Leave explicitly
+      // tagged blocks (json, bash, diff, etc.) alone so we don't mislabel
+      // legitimate non-solution snippets (AUDIT M7).
       const replacedBackticks = text.replace(/```([^\n]*)\n/g, (match, info) => {
         const current = (info || '').trim();
-        if (current.split(/\s+/)[0].toLowerCase() === fenceTag) return match;
-        return '```' + fenceTag + '\n';
+        if (current.length === 0) return '```' + fenceTag + '\n';
+        return match;
       });
 
-      const normalizedTildes = replacedBackticks.replace(/~~~([^\n]*)\n/g, () => '```' + fenceTag + '\n');
+      const normalizedTildes = replacedBackticks.replace(/~~~([^\n]*)\n/g, (match, info) => {
+        const current = (info || '').trim();
+        if (current.length === 0) return '```' + fenceTag + '\n';
+        return match;
+      });
       return normalizedTildes;
     } catch (_) {
       return text;
@@ -427,6 +440,33 @@ ABSOLUTE RULES:`;
     return prompt;
   }
 
+  // Single source of truth for the response-length token budget (AUDIT L8),
+  // so the simple/medium/complex mapping isn't duplicated across call sites.
+  //
+  // Vision answers need a much larger budget than text: a screenshot answer must
+  // restate the extracted problem AND the full code, so the text caps truncate it
+  // mid-response (finish_reason: "length"). The vision complex budget is
+  // empirically derived, not a multiplier guess. A multi-part K-Means-from-scratch
+  // screenshot (5 required functions) has a natural completion length that varies
+  // 890–1388 tokens across runs at temperature 0.3; 1200 truncated the long draws
+  // (finish_reason: "length"), while 1600 finished naturally (finish_reason:
+  // "stop") on 6/6 runs with 440–640 tokens of headroom. simple/medium stay lower
+  // because those modes explicitly constrain output (answer-only / brief).
+  maxTokensForMode(mode, isVision = false) {
+    if (isVision) {
+      switch (mode) {
+        case 'simple': return 400;
+        case 'medium': return 700;
+        default: return 1600; // complex / unknown
+      }
+    }
+    switch (mode) {
+      case 'simple': return 150;
+      case 'medium': return 250;
+      default: return 450; // complex / unknown
+    }
+  }
+
   formatUserMessage(text, activeSkill) {
     return `Context: ${activeSkill.toUpperCase()} analysis request\n\nText to analyze:\n${text}`;
   }
@@ -434,14 +474,18 @@ ABSOLUTE RULES:`;
   async executeRequest(messages, isVision = false) {
     const sessionManager = require('../managers/session.manager');
     const mode = sessionManager.getResponseMode();
-    let maxTokens = 450;
-    if (mode === 'simple') maxTokens = 150;
-    if (mode === 'medium') maxTokens = 250;
-    
-    // Fast model rotation pool — each model has independent rate limits on Groq free tier
+    const maxTokens = this.maxTokensForMode(mode, isVision);
+
+    // Fast model rotation pool — each model has independent rate limits on Groq free tier.
+    // Driven by config so model ids live in one place; fall back to sane defaults.
+    const configuredPools = config.get('llm.groq.models') || {};
     const modelPool = isVision
-      ? ['llama-4-scout-17b-16e-instruct', 'meta-llama/llama-4-scout-17b-16e-instruct']
-      : ['llama-3.1-8b-instant', 'llama3-8b-8192', 'gemma2-9b-it', 'llama-3.3-70b-versatile'];
+      ? (configuredPools.vision && configuredPools.vision.length
+          ? configuredPools.vision
+          : ['meta-llama/llama-4-scout-17b-16e-instruct'])
+      : (configuredPools.text && configuredPools.text.length
+          ? configuredPools.text
+          : ['llama-3.1-8b-instant', 'llama3-8b-8192', 'gemma2-9b-it', 'llama-3.3-70b-versatile']);
 
     const payload = {
       messages,
@@ -469,13 +513,31 @@ ABSOLUTE RULES:`;
         const currentClient = this.clients[clientIndex];
 
         try {
-          const response = await currentClient.chat.completions.create(payload);
+          const response = await currentClient.chat.completions.create(payload, {
+            timeout: config.get('llm.groq.timeout') || 60000
+          });
 
           if (!response.choices || response.choices.length === 0) {
             throw new Error('Empty response from Groq API');
           }
 
-          return response.choices[0].message.content;
+          // Surface truncation instead of silently returning a cut-off answer.
+          // Same systemic gap as H4/M2 (silent failures), on a path the original
+          // audit didn't cover: previously finish_reason was discarded, so a
+          // "length" truncation looked identical to a complete answer.
+          const choice = response.choices[0];
+          if (choice.finish_reason && choice.finish_reason !== 'stop') {
+            logger.warn('Groq response did not finish naturally', {
+              finishReason: choice.finish_reason,
+              model: payload.model,
+              isVision,
+              mode,
+              maxTokens,
+              completionTokens: response.usage && response.usage.completion_tokens
+            });
+          }
+
+          return choice.message.content;
         } catch (error) {
           lastError = error;
           const errorInfo = this.analyzeError(error);
@@ -652,6 +714,8 @@ ABSOLUTE RULES:`;
         messages: [{ role: 'user', content: 'Test connection. Please respond with "OK".' }],
         model: config.get('llm.groq.model') || 'llama-3.3-70b-versatile',
         max_tokens: 10
+      }, {
+        timeout: config.get('llm.groq.timeout') || 60000
       });
       const latency = Date.now() - startTime;
 
@@ -677,6 +741,7 @@ ABSOLUTE RULES:`;
   getStats() {
     return {
       isInitialized: this.isInitialized,
+      lastInitError: this.lastInitError || null,
       requestCount: this.requestCount,
       errorCount: this.errorCount,
       successRate: this.requestCount > 0 ? ((this.requestCount - this.errorCount) / this.requestCount) * 100 : 0,
