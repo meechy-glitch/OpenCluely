@@ -467,14 +467,101 @@ ABSOLUTE RULES:`;
     }
   }
 
+  /**
+   * Defensive parse of the extraction model's output into the fixed shape.
+   * Returns null on any failure — caller falls back to generic defaults.
+   * Never logs input/output content (PII).
+   */
+  parseApplicationContext(text) {
+    if (!text || typeof text !== 'string') return null;
+    try {
+      let s = text.trim();
+      const fence = s.match(/```(?:json)?\s*([\s\S]*?)```/i);
+      if (fence) s = fence[1].trim();
+      const start = s.indexOf('{');
+      const end = s.lastIndexOf('}');
+      if (start === -1 || end === -1 || end <= start) return null;
+      const json = JSON.parse(s.substring(start, end + 1));
+      return {
+        role: typeof json.role === 'string' ? json.role : null,
+        seniorityLevel: ['junior', 'mid', 'senior'].includes(json.seniorityLevel) ? json.seniorityLevel : null,
+        keyStack: Array.isArray(json.keyStack) ? json.keyStack.filter(x => typeof x === 'string') : [],
+        relevantExperience: Array.isArray(json.relevantExperience) ? json.relevantExperience.filter(x => typeof x === 'string') : []
+      };
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /**
+   * One LLM call to extract explicitly-stated facts from JD + resume.
+   * Token budget set empirically in Task 6 (APP_CONTEXT_MAX_TOKENS).
+   * Logs only lengths / finish-state — never the JD, resume, or extracted JSON.
+   */
+  async extractApplicationContext(jobDescriptionText, resumeText) {
+    if (!this.isInitialized) {
+      throw new Error('LLM service not initialized. Check Groq API key configuration.');
+    }
+    const jd = (jobDescriptionText || '').trim();
+    const resume = (resumeText || '').trim();
+    if (!jd || !resume) return null;
+
+    const APP_CONTEXT_MAX_TOKENS = 600; // PROVISIONAL — finalized empirically in Task 6
+
+    const prompt = `You will be given a job description and a candidate's resume. Extract ONLY what is explicitly stated. Do not infer, assume, or fill in anything not literally present in the text.
+Return valid JSON only, no other text:
+{
+  "role": string | null,           // exact title from JD; null if not stated
+  "seniorityLevel": "junior" | "mid" | "senior" | null,
+                                    // only if explicitly stated or strongly
+                                    // implied (e.g. years-of-experience
+                                    // requirement) — null otherwise, do not guess
+  "keyStack": string[],            // technologies explicitly named in the JD
+  "relevantExperience": string[]   // 3-5 short, one-sentence items drawn
+                                    // directly from the resume that are
+                                    // relevant to this JD — paraphrase for
+                                    // brevity if needed, but never invent or
+                                    // embellish beyond what's written
+}
+Job description:
+---
+${jd}
+---
+Resume:
+---
+${resume}
+---
+`;
+
+    try {
+      logger.info('Extracting application context', {
+        jdLength: jd.length,
+        resumeLength: resume.length
+      });
+      const responseText = await this.executeRequest(
+        [{ role: 'user', content: prompt }],
+        false,
+        { maxTokensOverride: APP_CONTEXT_MAX_TOKENS }
+      );
+      const parsed = this.parseApplicationContext(responseText);
+      logger.info('Application context extraction complete', { parsed: !!parsed });
+      return parsed;
+    } catch (error) {
+      logger.error('Application context extraction failed', { error: error.message });
+      return null;
+    }
+  }
+
   formatUserMessage(text, activeSkill) {
     return `Context: ${activeSkill.toUpperCase()} analysis request\n\nText to analyze:\n${text}`;
   }
 
-  async executeRequest(messages, isVision = false) {
+  async executeRequest(messages, isVision = false, options = {}) {
     const sessionManager = require('../managers/session.manager');
     const mode = sessionManager.getResponseMode();
-    const maxTokens = this.maxTokensForMode(mode, isVision);
+    const maxTokens = options.maxTokensOverride != null
+      ? options.maxTokensOverride
+      : this.maxTokensForMode(mode, isVision);
 
     // Fast model rotation pool — each model has independent rate limits on Groq free tier.
     // Driven by config so model ids live in one place; fall back to sane defaults.
