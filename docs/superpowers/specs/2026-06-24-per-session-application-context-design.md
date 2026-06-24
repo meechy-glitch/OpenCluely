@@ -180,12 +180,23 @@ later, every interview/DSA request:
 
 ## Error handling
 
-- Extraction LLM failure → `extractApplicationContext` returns `null`; UI shows a
-  non-fatal "couldn't extract context, running with generic defaults" message;
-  session proceeds.
-- JSON parse failure → same as above (`null`).
+Two distinct failure classes — do not conflate them:
+
+- **Uninitialized LLM service** (no/placeholder Groq key) → `extractApplicationContext`
+  **throws**, by design, matching the loud-failure pattern of every sibling
+  method (`processTextWithSkill` etc., AUDIT C1). This is an app-wide failure
+  (no interview answers are possible either), not a personalization gap. The
+  Task-4 IPC handler `try/catch` surfaces it as a modal toast ("Could not start
+  session: LLM service not initialized"). A silent `null`/generic-context
+  fallback here would wrongly hide a missing key behind "personalization didn't
+  apply", so it is explicitly NOT done. This throw is correct, not a defect.
+- **Extraction-call failure** (network error, model exhaustion) → caught inside
+  `extractApplicationContext`'s own `try/catch`, returns `null`; UI shows a
+  non-fatal "running with generic defaults" message; session proceeds.
+- **JSON parse failure** → `parseApplicationContext` returns `null` (never
+  throws); same generic-defaults outcome as above.
 - Missing/empty JD or resume → UI validation prevents submit; handler also
-  guards against empty input.
+  guards against empty input (`extractApplicationContext` returns `null`).
 - No context ever set → builders emit `''`; DSA/interview behave exactly as today.
 
 ## Verification (required before claiming done)

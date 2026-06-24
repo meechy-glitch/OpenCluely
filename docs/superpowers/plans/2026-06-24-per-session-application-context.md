@@ -17,6 +17,12 @@
 - "Start Session" replaces context AND clears conversation memory.
 - Token budgets (extraction max_tokens; DSA 450 text + 1600 vision) are set/confirmed by multi-sample empirical `finish_reason` evidence, never assumed.
 - Verification "show the handler" means paste the real source, not a summary.
+- Error-handling distinction (do NOT re-flag): `extractApplicationContext`
+  **throws** on uninitialized LLM service (no Groq key) — an app-wide failure
+  surfaced loudly via the Task-4 IPC `try/catch` toast, matching sibling
+  methods (AUDIT C1). Only *extraction-call* failures (network/exhaustion) and
+  *JSON parse* failures return `null` → generic defaults. "Return null on
+  failure" applies to those two cases, not to the uninitialized-service guard.
 
 ---
 
