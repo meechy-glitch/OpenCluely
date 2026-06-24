@@ -292,6 +292,29 @@ class LLMService {
     }
   }
 
+  /**
+   * Returns the per-session application-context block to prepend to system
+   * prompts, or '' when no context is set (so unset behavior is unchanged).
+   */
+  buildApplicationContextBlock() {
+    const sessionManager = require('../managers/session.manager');
+    const ctx = sessionManager.getApplicationContext();
+    if (!ctx) return '';
+    const role = ctx.role || 'not specified — calibrate generically';
+    const seniority = ctx.seniorityLevel || 'not specified — assume mid-level';
+    const keyStack = (Array.isArray(ctx.keyStack) && ctx.keyStack.length)
+      ? ctx.keyStack.join(', ') : 'not specified';
+    const experience = (Array.isArray(ctx.relevantExperience) && ctx.relevantExperience.length)
+      ? ctx.relevantExperience.map(e => `- ${e}`).join('\n')
+      : '(none extracted)';
+    return `Application context for this session:
+Role: ${role}
+Seniority: ${seniority}
+Key stack: ${keyStack}
+Relevant candidate experience:
+${experience}`;
+  }
+
   buildGroqRequest(text, activeSkill, sessionMemory, programmingLanguage) {
     const sessionManager = require('../managers/session.manager');
 
@@ -327,8 +350,14 @@ class LLMService {
       messages.push({ role: 'system', content: `## Reference Document Context\n${documentContext}\n\n## FIRST-PERSON RULE\nYou must adopt a first-person persona based on the reference document context provided above. When answering questions, speak directly from the perspective of the document's subject or author. Use "I", "me", "my". Keep your answers extremely concise (not too long, not too short). Do not break character.` });
     }
 
+    const appContextBlock = this.buildApplicationContextBlock();
     if (skillContext.skillPrompt) {
-      messages.push({ role: 'system', content: skillContext.skillPrompt });
+      const systemContent = appContextBlock
+        ? `${appContextBlock}\n\n${skillContext.skillPrompt}`
+        : skillContext.skillPrompt;
+      messages.push({ role: 'system', content: systemContent });
+    } else if (appContextBlock) {
+      messages.push({ role: 'system', content: appContextBlock });
     }
 
     const conversationContents = conversationHistory
@@ -407,7 +436,8 @@ class LLMService {
   getIntelligentTranscriptionPrompt(activeSkill, programmingLanguage, documentContext = null) {
     const sessionManager = require('../managers/session.manager');
     const mode = sessionManager.getResponseMode();
-    let prompt = `You are whispering answers to an interviewee during a live interview. The transcription has both the interviewer and interviewee's voice — ONLY answer the interviewer's questions. Ignore anything the interviewee says.
+    const appContextBlock = this.buildApplicationContextBlock();
+    let prompt = `${appContextBlock ? appContextBlock + '\n\n' : ''}You are whispering answers to an interviewee during a live interview. The transcription has both the interviewer and interviewee's voice — ONLY answer the interviewer's questions. Ignore anything the interviewee says.
 
 ABSOLUTE RULES:`;
 
