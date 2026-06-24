@@ -207,6 +207,11 @@ later, every interview/DSA request:
 5. **PII log audit.** Grep the new/changed code paths and confirm no
    `jobDescriptionText`, `resumeText`, or `applicationContext` content is logged
    at any level.
+6. **Handler separation — show real code.** "Show the handler" means paste the
+   actual `set-application-context` handler source (and the `setApplicationContext`
+   path it calls), not a summary — same evidence standard as every other
+   verification here. Confirm by inspection of the pasted code that it never
+   reaches `saveSettings` / `persistSettings` / `_settingsFilePath`.
 
 ## Out of scope
 
