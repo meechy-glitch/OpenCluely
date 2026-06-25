@@ -21,17 +21,31 @@ The spec's framing ("dsa/system-design/behavioral prompt builders", placeholders
 - Only `dsa` is a live skill. `promptLoader.getAvailableSkills()` returns
   `['dsa']`. There are no `system-design.md` / `behavioral.md` prompt files
   (only `prompts/dsa.md` and `prompts/programming.md`).
-- The system prompt is assembled at **two runtime points** in
+- The system prompt is assembled at **three runtime points** in
   `src/services/llm.service.js`, not in per-skill files:
   - `getIntelligentTranscriptionPrompt()` — the "whispering answers during a
     live interview" prompt (speech path). This *is* the de-facto behavioral /
     interview builder.
   - `getSkillContext()` (in `session.manager.js`) → consumed by
-    `buildGroqRequestWithHistory()` — uses `prompts/dsa.md` for the typed-text
-    and screenshot paths.
+    `buildGroqRequestWithHistory()` — uses `prompts/dsa.md` for the **typed-text**
+    path.
+  - `processImageWithSkill()` — the **screenshot/vision** path. A captured
+    screenshot is sent as an image directly to the vision model
+    (`main.js:triggerScreenshotOCR` → `processImageWithSkill`), NOT routed
+    through `buildGroqRequestWithHistory`. This path builds its own
+    system message (skill prompt) + user `[text, image_url]` message and uses
+    the vision token budget (1600).
 
-Therefore the injection is implemented inside these two runtime assembly points,
-gated on `applicationContext` being set. New skill-prompt files
+> **Correction (post-implementation):** an earlier draft of this section
+> wrongly folded the screenshot path into `buildGroqRequestWithHistory`.
+> Screenshots actually use `processImageWithSkill`, so the original Task 3
+> (which injected only into the two text/speech builders) left DSA screenshot
+> answers uncalibrated. Task 3 was reopened to inject into
+> `processImageWithSkill` as well — see Injection (C) and the reopened-Task-3
+> verification.
+
+Therefore the injection is implemented inside these three runtime assembly
+points, gated on `applicationContext` being set. New skill-prompt files
 (`system-design.md`, `behavioral.md`) are explicitly **out of scope** — a
 separate next step once this plumbing is proven.
 
@@ -118,13 +132,26 @@ buildApplicationContextBlock()
      {relevantExperience.map(e => `- ${e}`).join('\n') || "(none extracted)"}
 ```
 
-Prepended (as the leading part of the system message) in:
+Prepended (as the leading part of the system message) in **three** builders:
 - `getIntelligentTranscriptionPrompt()` — speech/interview path.
 - `buildGroqRequestWithHistory()` — the `skillContext.skillPrompt` system
-  message (typed-text + screenshot DSA path).
+  message (typed-text DSA path).
+- `processImageWithSkill()` — the screenshot/vision DSA path. To keep the
+  dump verification honest (no mirror), the message assembly is extracted into
+  a `buildImageMessages(activeSkill, programmingLanguage, imageDataUrl)` helper
+  that prepends the gated block to the skill-prompt system message; both
+  production and the verification dump call this single helper.
 
-When no context is set, the helper returns `''` and both paths must emit
+When no context is set, the helper returns `''` and all three paths must emit
 byte-for-byte what they emit today (verified, not assumed — see Verification).
+
+**Vision-call observability (no parallel request).** For the empirical
+1600-budget re-test, `executeRequest` optionally populates an out-param
+(`options.meta`) with the real call's `finishReason` and `completionTokens`;
+`processImageWithSkill` passes one and surfaces those in its returned
+`metadata`. Default behavior (no `options.meta`) is unchanged for every
+existing caller. This lets the vision test read real numbers off the actual
+production call instead of hand-building a parallel SDK request.
 
 ### D. UI — `chat.html`
 
@@ -201,20 +228,30 @@ Two distinct failure classes — do not conflate them:
 
 ## Verification (required before claiming done)
 
-1. **Context-set assembled-prompt dump.** With `applicationContext` set, print
-   the real `messages` array sent to Groq (both builders) and show the context
-   block is present.
-2. **Regression dump.** With `applicationContext` unset, show the assembled
-   prompt is byte-for-byte identical to current behavior (real check, not "the
-   if-statement covers it").
+1. **Context-set assembled-prompt dump — all three builders.** With
+   `applicationContext` set, print the real `messages`/prompt for the typed-text
+   builder, the transcription builder, AND the screenshot/vision builder
+   (`buildImageMessages`), showing the context block is present in each.
+2. **Regression dump — all three builders.** With `applicationContext` unset,
+   show each assembled prompt is byte-for-byte identical to current behavior
+   (real check, not "the if-statement covers it"). The vision dump must call the
+   real `buildImageMessages` helper (single-source with production), not a
+   hand-built mirror.
 3. **Extraction token test.** Multi-sample run of `extractApplicationContext`
    against real JD/resume samples; record `completion_tokens` + `finish_reason`;
    set `max_tokens` with headroom.
 4. **DSA budget re-test — both paths.** With the context block prepended, re-run
    the empirical `finish_reason` test against both the **450** text-complex and
-   the **1600** vision-complex DSA budgets, multi-sample. Confirm
-   `finish_reason: "stop"` holds across runs; no single lucky draw counted as
-   proof. Adjust budgets if evidence requires.
+   the **1600** vision-complex DSA budgets, multi-sample. The vision arm runs
+   the REAL `processImageWithSkill` call and reads `finishReason` /
+   `completionTokens` off its returned `metadata` (surfaced via `options.meta`
+   from the real internal `executeRequest`) — never a parallel/mirror request.
+   The 1600 case is a regression check (the block adds *input* tokens only;
+   `max_tokens` caps output) — clean `finish_reason: "stop"` across samples with
+   visible `completionTokens` headroom is sufficient; escalate to an explicit
+   `max_tokens` sweep only if any sample is borderline. The 450 text arm is a
+   direct multi-sample sweep. No single lucky draw counted as proof; adjust
+   budgets if evidence requires.
 5. **PII log audit.** Grep the new/changed code paths and confirm no
    `jobDescriptionText`, `resumeText`, or `applicationContext` content is logged
    at any level.
