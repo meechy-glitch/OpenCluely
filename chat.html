@@ -1647,7 +1647,7 @@
         const statusEl = document.getElementById('sessionModalStatus');
         const cancelBtn = document.getElementById('sessionCancelBtn');
         const startBtn = document.getElementById('sessionStartBtn');
-        if (!openBtn || !overlay) return;
+        if (!openBtn || !overlay || !jdInput || !resumeInput || !statusEl || !cancelBtn || !startBtn) return;
 
         const setStatus = (msg) => { statusEl.textContent = msg || ''; };
         const open = () => { setStatus(''); overlay.style.display = 'flex'; };
