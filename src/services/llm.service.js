@@ -553,7 +553,13 @@ ABSOLUTE RULES:`;
     const resume = (resumeText || '').trim();
     if (!jd || !resume) return null;
 
-    const APP_CONTEXT_MAX_TOKENS = 600; // PROVISIONAL — finalized empirically in Task 6
+    // Empirically derived (6 same-method temperature draws on a representative
+    // JD+resume): completion_tokens ranged 70–130, all finish_reason "stop".
+    // 384 ≈ 3× the observed max — comfortable headroom for richer real-world
+    // inputs (more keyStack entries / longer experience sentences) while staying
+    // small. The output JSON is structurally bounded (role, seniority, keyStack,
+    // 3–5 one-sentence experience items), so 384 is safe without being loose.
+    const APP_CONTEXT_MAX_TOKENS = 384;
 
     const prompt = `You will be given a job description and a candidate's resume. Extract ONLY what is explicitly stated. Do not infer, assume, or fill in anything not literally present in the text.
 Return valid JSON only, no other text:
