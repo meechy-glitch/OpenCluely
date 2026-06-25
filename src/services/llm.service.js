@@ -499,6 +499,18 @@ ABSOLUTE RULES:`;
   // (finish_reason: "length"), while 1600 finished naturally (finish_reason:
   // "stop") on 6/6 runs with 440–640 tokens of headroom. simple/medium stay lower
   // because those modes explicitly constrain output (answer-only / brief).
+  //
+  // Text complex = 1100: empirically derived across four DSA problems (temperature
+  // 0.4). Natural completion maxes: two-sum 520, LIS+reconstruction 527,
+  // Dijkstra 550, Edit-Distance+ops 870 — all finish_reason "stop" at a 1100/900
+  // observation cap. The prior 450 truncated heavier answers (Edit Distance hit
+  // "length" even with NO application-context block — a pre-existing bug, not
+  // caused by that feature); the block adds only ~+41 output tokens. 1100 ≈ 1.26×
+  // the observed 870 ceiling. NOTE: this 1100 is calibrated for the code-heavy
+  // DSA skill. Future skills must NOT silently inherit it — behavioral in
+  // particular should stay near the original 450 or lower, since its prompt already
+  // constrains answers to short, spoken-length replies and a large cap works
+  // against that design.
   maxTokensForMode(mode, isVision = false) {
     if (isVision) {
       switch (mode) {
@@ -510,7 +522,7 @@ ABSOLUTE RULES:`;
     switch (mode) {
       case 'simple': return 150;
       case 'medium': return 250;
-      default: return 450; // complex / unknown
+      default: return 1100; // complex / unknown — see note above (DSA-calibrated)
     }
   }
 

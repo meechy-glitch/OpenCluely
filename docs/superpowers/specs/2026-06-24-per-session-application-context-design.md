@@ -269,3 +269,19 @@ Two distinct failure classes — do not conflate them:
 - A separate "edit my pasted text" affordance (only full re-paste via Start
   Session for now).
 - Re-extraction from retained raw text (raw text is not retained).
+
+## Future-skills note: text-complex token budget (1100 is DSA-calibrated)
+
+The text-complex budget in `maxTokensForMode` was raised from 450 to **1100**
+to fix a pre-existing truncation of code-heavy DSA answers (Edit Distance
+naturally reaches ~870 tokens; 450 cut it off with `finish_reason: "length"`
+even with NO application-context block). This 1100 is calibrated for the
+**DSA / code-generation** skill specifically.
+
+When `system-design` / `behavioral` skills are added later, **do not let them
+silently inherit 1100 just because they also use "complex" mode.** In
+particular, **behavioral** should stay near the original 450 (or lower): its
+prompt already constrains answers to short, spoken-length replies, so a large
+cap works against that design rather than with it. At that point,
+`maxTokensForMode` should become skill-aware (or per-skill budgets introduced)
+rather than applying one text-complex number to every skill.
