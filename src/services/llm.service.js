@@ -78,27 +78,13 @@ class LLMService {
     this.requestCount++;
 
     try {
-      const { promptLoader } = require('../../prompt-loader');
-      const skillPrompt = promptLoader.getSkillPrompt(activeSkill, programmingLanguage) || '';
-
       const base64Image = imageBuffer.toString('base64');
       const imageUrl = `data:${mimeType};base64,${base64Image}`;
 
-      const messages = [];
+      const messages = this.buildImageMessages(activeSkill, programmingLanguage, imageUrl);
 
-      if (skillPrompt && skillPrompt.trim().length > 0) {
-        messages.push({ role: 'system', content: skillPrompt });
-      }
-
-      messages.push({
-        role: 'user',
-        content: [
-          { type: 'text', text: this.formatImageInstruction(activeSkill, programmingLanguage) },
-          { type: 'image_url', image_url: { url: imageUrl } }
-        ]
-      });
-
-      const responseText = await this.executeRequest(messages, true);
+      const meta = {};
+      const responseText = await this.executeRequest(messages, true, { meta });
 
       const finalResponse = programmingLanguage
         ? this.enforceProgrammingLanguage(responseText, programmingLanguage)
@@ -121,7 +107,9 @@ class LLMService {
           requestId: this.requestCount,
           usedFallback: false,
           isImageAnalysis: true,
-          mimeType
+          mimeType,
+          finishReason: meta.finishReason,
+          completionTokens: meta.completionTokens
         }
       };
     } catch (error) {
@@ -313,6 +301,35 @@ Seniority: ${seniority}
 Key stack: ${keyStack}
 Relevant candidate experience:
 ${experience}`;
+  }
+
+  /**
+   * Single source of truth for the screenshot/vision request messages.
+   * Prepends the gated application-context block to the skill-prompt system
+   * message (same gating as buildGroqRequestWithHistory). When no context is
+   * set, output is byte-identical to the previous inline assembly.
+   */
+  buildImageMessages(activeSkill, programmingLanguage, imageDataUrl) {
+    const { promptLoader } = require('../../prompt-loader');
+    const skillPrompt = promptLoader.getSkillPrompt(activeSkill, programmingLanguage) || '';
+    const appContextBlock = this.buildApplicationContextBlock();
+    const messages = [];
+    if (skillPrompt && skillPrompt.trim().length > 0) {
+      const systemContent = appContextBlock
+        ? `${appContextBlock}\n\n${skillPrompt}`
+        : skillPrompt;
+      messages.push({ role: 'system', content: systemContent });
+    } else if (appContextBlock) {
+      messages.push({ role: 'system', content: appContextBlock });
+    }
+    messages.push({
+      role: 'user',
+      content: [
+        { type: 'text', text: this.formatImageInstruction(activeSkill, programmingLanguage) },
+        { type: 'image_url', image_url: { url: imageDataUrl } }
+      ]
+    });
+    return messages;
   }
 
   buildGroqRequest(text, activeSkill, sessionMemory, programmingLanguage) {
@@ -652,6 +669,11 @@ ${resume}
               maxTokens,
               completionTokens: response.usage && response.usage.completion_tokens
             });
+          }
+
+          if (options && options.meta && typeof options.meta === 'object') {
+            options.meta.finishReason = choice.finish_reason;
+            options.meta.completionTokens = response.usage && response.usage.completion_tokens;
           }
 
           return choice.message.content;
