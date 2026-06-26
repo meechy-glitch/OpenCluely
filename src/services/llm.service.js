@@ -461,17 +461,25 @@ ABSOLUTE RULES:`;
   // "stop") on 6/6 runs with 440–640 tokens of headroom. simple/medium stay lower
   // because those modes explicitly constrain output (answer-only / brief).
   //
-  // Text complex = 1100: empirically derived across four DSA problems (temperature
-  // 0.4). Natural completion maxes: two-sum 520, LIS+reconstruction 527,
-  // Dijkstra 550, Edit-Distance+ops 870 — all finish_reason "stop" at a 1100/900
-  // observation cap. The prior 450 truncated heavier answers (Edit Distance hit
-  // "length" even with NO application-context block — a pre-existing bug, not
-  // caused by that feature); the block adds only ~+41 output tokens. 1100 ≈ 1.26×
-  // the observed 870 ceiling. NOTE: this 1100 is calibrated for the code-heavy
-  // DSA skill. Future skills must NOT silently inherit it — behavioral in
-  // particular should stay near the original 450 or lower, since its prompt already
-  // constrains answers to short, spoken-length replies and a large cap works
-  // against that design.
+  // Text complex = 1600: empirically derived for the current lead model
+  // openai/gpt-oss-120b across four DSA problems (two-sum, LIS+reconstruction,
+  // Dijkstra, Edit-Distance+ops), 6 runs each at temperature 0.4. Natural
+  // completion maxes (TOTAL completion tokens), all finish_reason "stop" at a
+  // 2048 observation cap: two-sum 543, LIS 700, Dijkstra 634, Edit-Distance 1260.
+  // gpt-oss-120b is a reasoning model: completion_tokens splits into reasoning +
+  // visible answer (reasoning_tokens confirmed present and real, ~120–440/call,
+  // also surfaced as message.reasoning). The visible answer alone peaks at only
+  // 817 — essentially unchanged from the old non-reasoning model's 870 — but the
+  // reasoning overhead pushes the TOTAL ceiling to 1260. 1600 ≈ 1.27× that 1260.
+  // CRITICAL: this budget is keyed to TOTAL completion tokens (reasoning +
+  // visible), NOT visible-answer length. The visible 817 looks "the same as
+  // before," but max_tokens caps the TOTAL — budgeting off 817 would truncate
+  // every reasoning-heavy run. The prior 1100 cap did exactly this: it clipped
+  // the 1231/1260-token Edit-Distance draws at finish_reason "length". NOTE: this
+  // 1600 is calibrated for the code-heavy DSA skill. Future skills must NOT
+  // silently inherit it — behavioral in particular should stay near 450 or lower,
+  // since its prompt already constrains answers to short, spoken-length replies
+  // and a large cap works against that design.
   maxTokensForMode(mode, isVision = false) {
     if (isVision) {
       switch (mode) {
@@ -483,7 +491,7 @@ ABSOLUTE RULES:`;
     switch (mode) {
       case 'simple': return 150;
       case 'medium': return 250;
-      default: return 1100; // complex / unknown — see note above (DSA-calibrated)
+      default: return 1600; // complex / unknown — see note above (DSA-calibrated)
     }
   }
 
