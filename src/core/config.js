@@ -46,7 +46,7 @@ class ConfigManager {
           // Vision ids must use the fully-qualified `meta-llama/...` form; the
           // bare id is not a valid Groq model (AUDIT H2).
           models: {
-            text: ['llama-3.1-8b-instant', 'llama3-8b-8192', 'gemma2-9b-it', 'llama-3.3-70b-versatile'],
+            text: ['openai/gpt-oss-120b', 'llama-3.1-8b-instant', 'llama-3.3-70b-versatile'],
             vision: ['meta-llama/llama-4-scout-17b-16e-instruct']
           },
           maxRetries: 5,

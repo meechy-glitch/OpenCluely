@@ -497,15 +497,26 @@ ABSOLUTE RULES:`;
     const maxTokens = this.maxTokensForMode(mode, isVision);
 
     // Fast model rotation pool — each model has independent rate limits on Groq free tier.
-    // Driven by config so model ids live in one place; fall back to sane defaults.
+    // Single source of truth: llm.groq.models in config. No inline fallback pool —
+    // a duplicated list silently drifts out of sync (M5).
     const configuredPools = config.get('llm.groq.models') || {};
-    const modelPool = isVision
-      ? (configuredPools.vision && configuredPools.vision.length
-          ? configuredPools.vision
-          : ['meta-llama/llama-4-scout-17b-16e-instruct'])
-      : (configuredPools.text && configuredPools.text.length
-          ? configuredPools.text
-          : ['llama-3.1-8b-instant', 'llama3-8b-8192', 'gemma2-9b-it', 'llama-3.3-70b-versatile']);
+    const poolKey = isVision ? 'vision' : 'text';
+    const modelPool = Array.isArray(configuredPools[poolKey])
+      ? configuredPools[poolKey].filter(Boolean)
+      : [];
+
+    if (modelPool.length === 0) {
+      // Fail loudly instead of silently degrading to a single model with no
+      // rotation. An empty/broken model pool is a config error, not a runtime
+      // condition to paper over — same principle as the missing-API-key guard (C1).
+      const hint = `Groq ${poolKey} model pool is empty — set llm.groq.models.${poolKey} in config`;
+      logger.error('Groq model pool misconfigured — refusing to run with no rotation pool', {
+        poolKey,
+        isVision,
+        hint
+      });
+      throw new Error(hint);
+    }
 
     const payload = {
       messages,
