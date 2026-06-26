@@ -470,40 +470,6 @@ class ApplicationController {
       return { success: true };
     });
 
-    ipcMain.handle("set-application-context", async (event, payload) => {
-      try {
-        const jobDescriptionText = payload && payload.jobDescriptionText;
-        const resumeText = payload && payload.resumeText;
-
-        // One extraction call. Raw JD/resume are only these locals — they are
-        // never stored on sessionManager and go out of scope when this returns.
-        const applicationContext = await llmService.extractApplicationContext(
-          jobDescriptionText,
-          resumeText
-        );
-
-        // New session: wipe conversation memory, then apply the new context
-        // (clear() resets applicationContext, so set AFTER it).
-        sessionManager.clear();
-        sessionManager.setApplicationContext(applicationContext);
-        windowManager.broadcastToAllWindows("session-cleared", {});
-
-        // Log only counts/booleans — never the JD, resume, or extracted content.
-        logger.info("Application context session started", {
-          extracted: !!applicationContext,
-          keyStackCount: applicationContext && Array.isArray(applicationContext.keyStack)
-            ? applicationContext.keyStack.length : 0,
-          experienceCount: applicationContext && Array.isArray(applicationContext.relevantExperience)
-            ? applicationContext.relevantExperience.length : 0
-        });
-
-        return { success: true, applicationContext };
-      } catch (error) {
-        logger.error("Failed to set application context", { error: error.message });
-        return { success: false, error: error.message };
-      }
-    });
-
     ipcMain.handle("get-skill-prompt", (event, skillName) => {
       try {
         const { promptLoader } = require('./prompt-loader');

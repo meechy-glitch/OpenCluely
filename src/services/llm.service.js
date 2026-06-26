@@ -281,46 +281,14 @@ class LLMService {
   }
 
   /**
-   * Returns the per-session application-context block to prepend to system
-   * prompts, or '' when no context is set (so unset behavior is unchanged).
-   */
-  buildApplicationContextBlock() {
-    const sessionManager = require('../managers/session.manager');
-    const ctx = sessionManager.getApplicationContext();
-    if (!ctx) return '';
-    const role = ctx.role || 'not specified — calibrate generically';
-    const seniority = ctx.seniorityLevel || 'not specified — assume mid-level';
-    const keyStack = (Array.isArray(ctx.keyStack) && ctx.keyStack.length)
-      ? ctx.keyStack.join(', ') : 'not specified';
-    const experience = (Array.isArray(ctx.relevantExperience) && ctx.relevantExperience.length)
-      ? ctx.relevantExperience.map(e => `- ${e}`).join('\n')
-      : '(none extracted)';
-    return `Application context for this session:
-Role: ${role}
-Seniority: ${seniority}
-Key stack: ${keyStack}
-Relevant candidate experience:
-${experience}`;
-  }
-
-  /**
    * Single source of truth for the screenshot/vision request messages.
-   * Prepends the gated application-context block to the skill-prompt system
-   * message (same gating as buildGroqRequestWithHistory). When no context is
-   * set, output is byte-identical to the previous inline assembly.
    */
   buildImageMessages(activeSkill, programmingLanguage, imageDataUrl) {
     const { promptLoader } = require('../../prompt-loader');
     const skillPrompt = promptLoader.getSkillPrompt(activeSkill, programmingLanguage) || '';
-    const appContextBlock = this.buildApplicationContextBlock();
     const messages = [];
     if (skillPrompt && skillPrompt.trim().length > 0) {
-      const systemContent = appContextBlock
-        ? `${appContextBlock}\n\n${skillPrompt}`
-        : skillPrompt;
-      messages.push({ role: 'system', content: systemContent });
-    } else if (appContextBlock) {
-      messages.push({ role: 'system', content: appContextBlock });
+      messages.push({ role: 'system', content: skillPrompt });
     }
     messages.push({
       role: 'user',
@@ -367,14 +335,8 @@ ${experience}`;
       messages.push({ role: 'system', content: `## Reference Document Context\n${documentContext}\n\n## FIRST-PERSON RULE\nYou must adopt a first-person persona based on the reference document context provided above. When answering questions, speak directly from the perspective of the document's subject or author. Use "I", "me", "my". Keep your answers extremely concise (not too long, not too short). Do not break character.` });
     }
 
-    const appContextBlock = this.buildApplicationContextBlock();
     if (skillContext.skillPrompt) {
-      const systemContent = appContextBlock
-        ? `${appContextBlock}\n\n${skillContext.skillPrompt}`
-        : skillContext.skillPrompt;
-      messages.push({ role: 'system', content: systemContent });
-    } else if (appContextBlock) {
-      messages.push({ role: 'system', content: appContextBlock });
+      messages.push({ role: 'system', content: skillContext.skillPrompt });
     }
 
     const conversationContents = conversationHistory
@@ -453,8 +415,7 @@ ${experience}`;
   getIntelligentTranscriptionPrompt(activeSkill, programmingLanguage, documentContext = null) {
     const sessionManager = require('../managers/session.manager');
     const mode = sessionManager.getResponseMode();
-    const appContextBlock = this.buildApplicationContextBlock();
-    let prompt = `${appContextBlock ? appContextBlock + '\n\n' : ''}You are whispering answers to an interviewee during a live interview. The transcription has both the interviewer and interviewee's voice — ONLY answer the interviewer's questions. Ignore anything the interviewee says.
+    let prompt = `You are whispering answers to an interviewee during a live interview. The transcription has both the interviewer and interviewee's voice — ONLY answer the interviewer's questions. Ignore anything the interviewee says.
 
 ABSOLUTE RULES:`;
 
@@ -526,97 +487,6 @@ ABSOLUTE RULES:`;
     }
   }
 
-  /**
-   * Defensive parse of the extraction model's output into the fixed shape.
-   * Returns null on any failure — caller falls back to generic defaults.
-   * Never logs input/output content (PII).
-   */
-  parseApplicationContext(text) {
-    if (!text || typeof text !== 'string') return null;
-    try {
-      let s = text.trim();
-      const fence = s.match(/```(?:json)?\s*([\s\S]*?)```/i);
-      if (fence) s = fence[1].trim();
-      const start = s.indexOf('{');
-      const end = s.lastIndexOf('}');
-      if (start === -1 || end === -1 || end <= start) return null;
-      const json = JSON.parse(s.substring(start, end + 1));
-      return {
-        role: typeof json.role === 'string' ? json.role : null,
-        seniorityLevel: ['junior', 'mid', 'senior'].includes(json.seniorityLevel) ? json.seniorityLevel : null,
-        keyStack: Array.isArray(json.keyStack) ? json.keyStack.filter(x => typeof x === 'string') : [],
-        relevantExperience: Array.isArray(json.relevantExperience) ? json.relevantExperience.filter(x => typeof x === 'string') : []
-      };
-    } catch (_) {
-      return null;
-    }
-  }
-
-  /**
-   * One LLM call to extract explicitly-stated facts from JD + resume.
-   * Token budget set empirically in Task 6 (APP_CONTEXT_MAX_TOKENS).
-   * Logs only lengths / finish-state — never the JD, resume, or extracted JSON.
-   */
-  async extractApplicationContext(jobDescriptionText, resumeText) {
-    if (!this.isInitialized) {
-      throw new Error('LLM service not initialized. Check Groq API key configuration.');
-    }
-    const jd = (jobDescriptionText || '').trim();
-    const resume = (resumeText || '').trim();
-    if (!jd || !resume) return null;
-
-    // Empirically derived (6 same-method temperature draws on a representative
-    // JD+resume): completion_tokens ranged 70–130, all finish_reason "stop".
-    // 384 ≈ 3× the observed max — comfortable headroom for richer real-world
-    // inputs (more keyStack entries / longer experience sentences) while staying
-    // small. The output JSON is structurally bounded (role, seniority, keyStack,
-    // 3–5 one-sentence experience items), so 384 is safe without being loose.
-    const APP_CONTEXT_MAX_TOKENS = 384;
-
-    const prompt = `You will be given a job description and a candidate's resume. Extract ONLY what is explicitly stated. Do not infer, assume, or fill in anything not literally present in the text.
-Return valid JSON only, no other text:
-{
-  "role": string | null,           // exact title from JD; null if not stated
-  "seniorityLevel": "junior" | "mid" | "senior" | null,
-                                    // only if explicitly stated or strongly
-                                    // implied (e.g. years-of-experience
-                                    // requirement) — null otherwise, do not guess
-  "keyStack": string[],            // technologies explicitly named in the JD
-  "relevantExperience": string[]   // 3-5 short, one-sentence items drawn
-                                    // directly from the resume that are
-                                    // relevant to this JD — paraphrase for
-                                    // brevity if needed, but never invent or
-                                    // embellish beyond what's written
-}
-Job description:
----
-${jd}
----
-Resume:
----
-${resume}
----
-`;
-
-    try {
-      logger.info('Extracting application context', {
-        jdLength: jd.length,
-        resumeLength: resume.length
-      });
-      const responseText = await this.executeRequest(
-        [{ role: 'user', content: prompt }],
-        false,
-        { maxTokensOverride: APP_CONTEXT_MAX_TOKENS }
-      );
-      const parsed = this.parseApplicationContext(responseText);
-      logger.info('Application context extraction complete', { parsed: !!parsed });
-      return parsed;
-    } catch (error) {
-      logger.error('Application context extraction failed', { error: error.message });
-      return null;
-    }
-  }
-
   formatUserMessage(text, activeSkill) {
     return `Context: ${activeSkill.toUpperCase()} analysis request\n\nText to analyze:\n${text}`;
   }
@@ -624,9 +494,7 @@ ${resume}
   async executeRequest(messages, isVision = false, options = {}) {
     const sessionManager = require('../managers/session.manager');
     const mode = sessionManager.getResponseMode();
-    const maxTokens = options.maxTokensOverride != null
-      ? options.maxTokensOverride
-      : this.maxTokensForMode(mode, isVision);
+    const maxTokens = this.maxTokensForMode(mode, isVision);
 
     // Fast model rotation pool — each model has independent rate limits on Groq free tier.
     // Driven by config so model ids live in one place; fall back to sane defaults.

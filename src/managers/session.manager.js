@@ -11,7 +11,6 @@ class SessionManager {
     this.currentSkill = 'dsa'; // Default skill is DSA
     this.responseMode = 'complex'; // Default to complex
     this.isInitialized = false;
-    this.applicationContext = null; // session-only; never persisted to disk
 
     this.initializeWithSkillPrompts();
   }
@@ -472,7 +471,6 @@ class SessionManager {
     const eventCount = this.sessionMemory.length;
     this.sessionMemory = [];
     this.isInitialized = false;
-    this.applicationContext = null;
 
     logger.info('Session memory cleared', { eventCount });
 
@@ -506,29 +504,6 @@ class SessionManager {
 
   getDocumentContext() {
     return this.documentContext || null;
-  }
-
-  /**
-   * Per-session application context (extracted JD/resume facts).
-   * In-memory only — never persisted to disk, discarded on restart/clear.
-   */
-  setApplicationContext(applicationContext) {
-    this.applicationContext = applicationContext || null;
-    logger.info('Application context updated', {
-      hasContext: !!this.applicationContext,
-      keyStackCount: this.applicationContext && Array.isArray(this.applicationContext.keyStack)
-        ? this.applicationContext.keyStack.length : 0,
-      experienceCount: this.applicationContext && Array.isArray(this.applicationContext.relevantExperience)
-        ? this.applicationContext.relevantExperience.length : 0
-    });
-  }
-
-  getApplicationContext() {
-    return this.applicationContext || null;
-  }
-
-  clearApplicationContext() {
-    this.applicationContext = null;
   }
 }
 

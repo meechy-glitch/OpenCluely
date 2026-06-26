@@ -810,33 +810,6 @@
         color: #64b5f6;
         font-weight: 600;
       }
-      .session-modal-overlay {
-        position: fixed; inset: 0; z-index: 1000;
-        background: rgba(0,0,0,0.6);
-        display: flex; align-items: center; justify-content: center;
-        -webkit-app-region: no-drag;
-      }
-      .session-modal {
-        width: 88%; max-width: 460px; max-height: 82vh; overflow-y: auto;
-        background: rgba(20,20,20,0.97); border: 1px solid rgba(255,255,255,0.12);
-        border-radius: 10px; padding: 16px; color: #eee;
-      }
-      .session-modal-title { font-size: 14px; font-weight: 600; margin-bottom: 10px; }
-      .session-modal-label { display: block; font-size: 11px; opacity: 0.8; margin: 8px 0 4px; }
-      .session-modal-textarea {
-        width: 100%; min-height: 96px; resize: vertical;
-        background: rgba(255,255,255,0.06); color: #eee;
-        border: 1px solid rgba(255,255,255,0.12); border-radius: 6px;
-        padding: 8px; font-size: 12px; font-family: inherit;
-      }
-      .session-modal-status { font-size: 11px; min-height: 16px; margin-top: 8px; opacity: 0.9; }
-      .session-modal-actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 12px; }
-      .session-modal-btn {
-        background: rgba(255,255,255,0.1); color: #eee; border: none;
-        border-radius: 6px; padding: 6px 14px; font-size: 12px; cursor: pointer;
-      }
-      .session-modal-btn.primary { background: rgba(76,175,80,0.8); }
-      .session-modal-btn:disabled { opacity: 0.5; cursor: default; }
     </style>
   </head>
   <body>
@@ -872,9 +845,6 @@
               <div class="custom-dropdown-item selected" data-value="complex">Complex</div>
             </div>
           </div>
-          <button class="icon-button" id="startSessionBtn" title="Start interview session (paste JD + resume)">
-            <i class="fa-solid fa-id-card-clip"></i>
-          </button>
           <button class="icon-button" id="clearHistoryBtn" title="Clear chat history">
             <i class="fas fa-trash"></i>
           </button>
@@ -919,21 +889,6 @@
           <div class="shortcut-row"><span class="shortcut-label">Settings</span><span class="shortcut-key">Ctrl+,</span></div>
           <div class="shortcut-row"><span class="shortcut-label">This Menu</span><span class="shortcut-key">Ctrl+Shift+Z</span></div>
           <div class="shortcut-mode-indicator">Current mode: <span id="shortcutModeLabel">Complex</span></div>
-        </div>
-      </div>
-
-      <div class="session-modal-overlay" id="sessionModalOverlay" style="display:none;">
-        <div class="session-modal">
-          <div class="session-modal-title">Start Interview Session</div>
-          <label class="session-modal-label">Job Description</label>
-          <textarea id="sessionJdInput" class="session-modal-textarea" placeholder="Paste the job description..."></textarea>
-          <label class="session-modal-label">Resume</label>
-          <textarea id="sessionResumeInput" class="session-modal-textarea" placeholder="Paste your resume..."></textarea>
-          <div class="session-modal-status" id="sessionModalStatus"></div>
-          <div class="session-modal-actions">
-            <button class="session-modal-btn" id="sessionCancelBtn">Cancel</button>
-            <button class="session-modal-btn primary" id="sessionStartBtn">Start Session</button>
-          </div>
         </div>
       </div>
     </div>
@@ -1638,51 +1593,6 @@
       if (!chatHistory || chatHistory.length === 0) {
         addMessage('Recording in Progress. press Alt+R to stop recording.', 'system');
       }
-
-      (function setupSessionModal() {
-        const openBtn = document.getElementById('startSessionBtn');
-        const overlay = document.getElementById('sessionModalOverlay');
-        const jdInput = document.getElementById('sessionJdInput');
-        const resumeInput = document.getElementById('sessionResumeInput');
-        const statusEl = document.getElementById('sessionModalStatus');
-        const cancelBtn = document.getElementById('sessionCancelBtn');
-        const startBtn = document.getElementById('sessionStartBtn');
-        if (!openBtn || !overlay || !jdInput || !resumeInput || !statusEl || !cancelBtn || !startBtn) return;
-
-        const setStatus = (msg) => { statusEl.textContent = msg || ''; };
-        const open = () => { setStatus(''); overlay.style.display = 'flex'; };
-        const close = () => { overlay.style.display = 'none'; };
-
-        openBtn.addEventListener('click', open);
-        cancelBtn.addEventListener('click', close);
-        overlay.addEventListener('click', (e) => { if (e.target === overlay) close(); });
-
-        startBtn.addEventListener('click', async () => {
-          const jobDescriptionText = (jdInput.value || '').trim();
-          const resumeText = (resumeInput.value || '').trim();
-          if (!jobDescriptionText || !resumeText) {
-            setStatus('Please paste both the job description and your resume.');
-            return;
-          }
-          startBtn.disabled = true; cancelBtn.disabled = true;
-          setStatus('Extracting session context…');
-          try {
-            const res = await window.electronAPI.setApplicationContext({ jobDescriptionText, resumeText });
-            if (res && res.success) {
-              const role = res.applicationContext && res.applicationContext.role;
-              setStatus(`Session started${role ? ' — ' + role : ' (generic context)'}.`);
-              jdInput.value = ''; resumeInput.value = '';
-              setTimeout(close, 900);
-            } else {
-              setStatus('Could not start session: ' + ((res && res.error) || 'unknown error'));
-            }
-          } catch (err) {
-            setStatus('Could not start session: ' + err.message);
-          } finally {
-            startBtn.disabled = false; cancelBtn.disabled = false;
-          }
-        });
-      })();
     </script>
   </body>
 </html>
