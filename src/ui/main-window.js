@@ -532,7 +532,6 @@ class MainWindowUI {
             'sales': 'Sales',
             'presentation': 'Presentation',
             'data-science': 'Data Science',
-            'programming': 'Programming',
             'devops': 'DevOps',
             'system-design': 'System Design',
             'negotiation': 'Negotiation'
@@ -672,7 +671,6 @@ class MainWindowUI {
             'sales': 'Sales',
             'presentation': 'Presentation',
             'data-science': 'Data Science',
-            'programming': 'Programming',
             'devops': 'DevOps',
             'system-design': 'System Design',
             'negotiation': 'Negotiation'
@@ -785,7 +783,6 @@ class MainWindowUI {
             'sales': 'Sales',
             'presentation': 'Presentation',
             'data-science': 'Data Science',
-            'programming': 'Programming',
             'devops': 'DevOps',
             'system-design': 'System Design',
             'negotiation': 'Negotiation'
