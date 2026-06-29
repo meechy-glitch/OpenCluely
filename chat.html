@@ -1301,13 +1301,34 @@
       // Helpers to capture AI response into chat (text + snippets)
       function extractCodeBlocks(text) {
         if (!text) return [];
+        // Sequential fence pairing. The model reliably emits fences in PAIRS
+        // (open/close), even when it closes a block with ```lang instead of a bare
+        // ``` — so every fence marker is collected and paired in order: 0-1 open/
+        // close, 2-3, etc. Everything BETWEEN a pair is the block, including any
+        // column-0 lines that look like markdown headers but are really in-code
+        // comments (e.g. "# Example usage"). A markdown-header close heuristic is
+        // intentionally NOT used: it mis-fired on in-code "#" lines and split a
+        // single fenced solution apart, orphaning the rest as visible prose.
+        // An odd trailing (unclosed) fence closes at EOF.
+        const lines = text.split('\n');
+        const fenceRe = /^[ \t]*(```|~~~)(.*)$/;
+        const fences = [];
+        for (let idx = 0; idx < lines.length; idx++) {
+          const m = lines[idx].match(fenceRe);
+          if (m) fences.push({ idx, info: (m[2] || '').trim() });
+        }
         const blocks = [];
-        const regex = /(```|~~~)([^\n]*)\n([\s\S]*?)\1/g; // supports ```lang and ~~~lang
-        let match;
-        while ((match = regex.exec(text)) !== null) {
-          const info = (match[2] || '').trim();
-          const langToken = info.split(/\s+/)[0] || 'text';
-          blocks.push({ language: langToken, code: match[3], fullMatch: match[0] });
+        for (let p = 0; p < fences.length; p += 2) {
+          const open = fences[p];
+          const langToken = open.info.split(/\s+/)[0] || 'text';
+          const hasClose = p + 1 < fences.length;
+          const closeIdx = hasClose ? fences[p + 1].idx : lines.length;   // odd trailing -> EOF
+          const fullEnd = hasClose ? closeIdx : lines.length - 1;         // last line of fullMatch
+          blocks.push({
+            language: langToken,
+            code: lines.slice(open.idx + 1, closeIdx).join('\n'),
+            fullMatch: lines.slice(open.idx, fullEnd + 1).join('\n')
+          });
         }
         return blocks;
       }
@@ -1414,10 +1435,18 @@
         const blocks = extractCodeBlocks(response);
         const textOnly = stripCodeBlocks(response, blocks);
 
-        // Add text response only - code snippets are not shown in the chat
+        // Render the text explanation, then the extracted code blocks as
+        // snippets. The live path now matches the reload-from-history path
+        // (loadHistory), which renders both messages and snippets — so code no
+        // longer silently vanishes after extraction.
         if (textOnly && textOnly.trim().length) {
           firstElement = addMessage(textOnly, 'assistant');
         }
+        blocks.forEach(b => {
+          if (!b.code.trim()) return; // skip empty fences (e.g. a stray ```python used as a closer)
+          const el = addCodeSnippet(b.language, b.code);
+          if (!firstElement) firstElement = el;
+        });
 
         // After all content is rendered, scroll to the FIRST element of the response
         if (firstElement) {
