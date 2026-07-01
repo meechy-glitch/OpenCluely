@@ -875,12 +875,25 @@ class ApplicationController {
       const needsProgrammingLanguage = skillsRequiringProgrammingLanguage.includes(this.activeSkill);
 
       const lang = this.codingLanguage === 'auto' ? null : this.codingLanguage;
-      const llmResult = await llmService.processImageWithSkill(
+
+      // Two-stage pipeline (replaces the single processImageWithSkill call):
+      //   Stage 1 — llama-4-scout transcribes the image to plain problem text.
+      //   Stage 2 — gpt-oss-120b reasons + solves that text with full dsa.md.
+      // Separating reading from reasoning fixes the vision-path desync where the
+      // weaker vision model's combined load broke multi-step self-verification.
+      // If stage 1 throws (unreadable/garbage), it propagates to the catch below
+      // and surfaces via broadcastOCRError — never silently proceed to stage 2
+      // with bad input (audit C1/H4).
+      const transcribedText = await llmService.transcribeImageToText(
         capture.imageBuffer,
-        capture.mimeType || 'image/png',
+        capture.mimeType || 'image/png'
+      );
+
+      const llmResult = await llmService.solveTextWithSkill(
+        transcribedText,
         this.activeSkill,
-        [],
-        needsProgrammingLanguage ? lang : null
+        needsProgrammingLanguage ? lang : null,
+        []
       );
 
       // Record model response in session
