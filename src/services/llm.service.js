@@ -2,6 +2,7 @@ const Groq = require('groq-sdk');
 const logger = require('../core/logger').createServiceLogger('LLM');
 const config = require('../core/config');
 const { promptLoader } = require('../../prompt-loader');
+const loopRepair = require('./loop-repair.service');
 
 class LLMService {
   constructor() {
@@ -270,9 +271,15 @@ class LLMService {
       const meta = {};
       const responseText = await this.executeRequest(messages, false, { meta });
 
-      const finalResponse = programmingLanguage
+      let finalResponse = programmingLanguage
         ? this.enforceProgrammingLanguage(responseText, programmingLanguage)
         : responseText;
+
+      // Deterministic post-generation repair for the K-Means loop-exit desync
+      // (DSA + python only). Fails safe: correct code comes back unchanged.
+      if (activeSkill === 'dsa' && String(programmingLanguage).toLowerCase() === 'python') {
+        finalResponse = await loopRepair.repairPythonInResponse(finalResponse);
+      }
 
       logger.logPerformance('LLM stage-2 solve', startTime, {
         activeSkill,
