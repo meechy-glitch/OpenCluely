@@ -63,7 +63,14 @@ class LLMService {
   }
 
   /**
-   * Process an image directly with Groq (using vision model)
+   * Process an image directly with Groq (using vision model).
+   *
+   * DEPRECATED (two-stage migration): the screenshot path in main.js now uses
+   * transcribeImageToText → solveTextWithSkill instead of this single call,
+   * to separate image reading (llama-4-scout) from code reasoning
+   * (gpt-oss-120b). No remaining production caller. Kept intentionally (not
+   * deleted) until the two-stage path is confirmed in review; safe to remove
+   * once confirmed. Do NOT reintroduce as the screenshot entry point.
    */
   async processImageWithSkill(imageBuffer, mimeType, activeSkill, sessionMemory = [], programmingLanguage = null) {
     if (!this.isInitialized) {
@@ -127,6 +134,176 @@ class LLMService {
         fallback.metadata.isImageAnalysis = true;
         return fallback;
       }
+      throw error;
+    }
+  }
+
+  // --- Two-stage screenshot pipeline -------------------------------------
+  // Stage 1: pure transcription. llama-4-scout reads the image and emits the
+  // problem text verbatim — nothing else. Deliberately isolated from the skill
+  // path: NO dsa.md, NO skill/mode/language injection, NO buildImageMessages.
+  // Loading the weaker vision model with reading + reasoning + code-writing at
+  // once was the source of the K-Means loop-exit desync (6/6). Here it only
+  // reads; gpt-oss-120b (proven 4/4 on that bug) does the reasoning in stage 2.
+  //
+  // Budget: transcription length is bounded by the problem statement itself,
+  // not by an answer that must restate the problem AND emit full code — so it
+  // is much smaller than the 1600 vision-answer budget.
+  //
+  // Empirically derived on llama-4-scout at the runtime generation params
+  // (temperature 0.7, top_p 0.95), 4 distinct real screenshots × 3 samples
+  // each, observed at a 2048 cap so nothing truncated:
+  //   K-Means (long, multi-part + code stub) 179/179/179  finish_reason stop
+  //   BFS shortest-path (medium)             174/174/172  stop
+  //   Two-pointer container (short)           95/ 95/ 98  stop
+  //   DP longest-increasing-path (short)      67/ 65/ 67  stop
+  // Real ceiling = 179 completion tokens; all 12/12 finished naturally (stop),
+  // output stable across samples. 512 ≈ 2.9× that ceiling — deliberate headroom
+  // for full-length problems that include Example/Constraints blocks the test
+  // crops omitted, which can roughly double the longest observed. The provisional
+  // 800 was retired as ~4.5× over the measured ceiling.
+  TRANSCRIPTION_MAX_TOKENS = 512;
+
+  buildTranscriptionMessages(imageDataUrl) {
+    // Minimal, skill-agnostic prompt. No system prompt at all.
+    return [
+      {
+        role: 'user',
+        content: [
+          {
+            type: 'text',
+            text: 'Extract the problem statement from this image exactly as written. Output only the text, no analysis, no solution, no code.'
+          },
+          { type: 'image_url', image_url: { url: imageDataUrl } }
+        ]
+      }
+    ];
+  }
+
+  async transcribeImageToText(imageBuffer, mimeType) {
+    if (!this.isInitialized) {
+      throw new Error('LLM service not initialized. Check Groq API key configuration.');
+    }
+    if (!imageBuffer || !Buffer.isBuffer(imageBuffer)) {
+      throw new Error('Invalid image buffer provided to transcribeImageToText');
+    }
+
+    const startTime = Date.now();
+    this.requestCount++;
+
+    const base64Image = imageBuffer.toString('base64');
+    const imageUrl = `data:${mimeType};base64,${base64Image}`;
+    const messages = this.buildTranscriptionMessages(imageUrl);
+
+    const meta = {};
+    let transcript;
+    try {
+      // isVision=true → vision model pool (llama-4-scout). Own pinned budget via
+      // the maxTokens override, NOT the mode-based vision budget.
+      transcript = await this.executeRequest(messages, true, {
+        meta,
+        maxTokens: this.TRANSCRIPTION_MAX_TOKENS
+      });
+    } catch (error) {
+      this.errorCount++;
+      logger.error('Stage 1 transcription failed', {
+        error: error.message,
+        imageSize: imageBuffer.length,
+        requestId: this.requestCount
+      });
+      // Loud failure: never fall back to canned text (would feed garbage to
+      // stage 2). Rethrow so the caller surfaces it to the UI (audit C1/H4).
+      throw new Error(`Image transcription failed: ${error.message}`);
+    }
+
+    const cleaned = (transcript || '').trim();
+
+    // Distinct timing line for stage 1 — separate from the stage-2 solve log.
+    logger.logPerformance('LLM stage-1 transcription', startTime, {
+      transcriptLength: cleaned.length,
+      finishReason: meta.finishReason,
+      completionTokens: meta.completionTokens,
+      requestId: this.requestCount
+    });
+
+    // Validate it looks like a real problem statement, not empty/garbage.
+    // Under ~20 chars can't be a problem; reject loudly rather than solve noise.
+    if (cleaned.length < 20) {
+      this.errorCount++;
+      throw new Error(
+        `Image transcription returned no usable problem statement (got ${cleaned.length} chars). ` +
+        `The screenshot may be unreadable or contain no problem text.`
+      );
+    }
+
+    return cleaned;
+  }
+
+  // Stage 2: reason + solve over the transcribed text using the full dsa.md
+  // system prompt on gpt-oss-120b (models.text[0], proven 4/4 on the desync
+  // self-check). Reuses the existing text pipeline end-to-end — buildGroqRequest
+  // (→ buildGroqRequestWithHistory → getSkillContext) + executeRequest(text
+  // pool) + the empirically-tuned text-complex budget (1600).
+  async solveTextWithSkill(text, activeSkill, programmingLanguage = null, sessionMemory = []) {
+    if (!this.isInitialized) {
+      throw new Error('LLM service not initialized. Check Groq API key configuration.');
+    }
+
+    const cleanText = text && typeof text === 'string' ? text.trim() : '';
+    if (!cleanText) {
+      throw new Error('Empty transcribed text provided to solveTextWithSkill');
+    }
+
+    const startTime = Date.now();
+    this.requestCount++;
+
+    try {
+      logger.info('Stage 2: solving transcribed text with skill', {
+        activeSkill,
+        textLength: cleanText.length,
+        programmingLanguage: programmingLanguage || 'not specified',
+        requestId: this.requestCount
+      });
+
+      const messages = this.buildGroqRequest(cleanText, activeSkill, sessionMemory, programmingLanguage);
+
+      const meta = {};
+      const responseText = await this.executeRequest(messages, false, { meta });
+
+      const finalResponse = programmingLanguage
+        ? this.enforceProgrammingLanguage(responseText, programmingLanguage)
+        : responseText;
+
+      logger.logPerformance('LLM stage-2 solve', startTime, {
+        activeSkill,
+        textLength: cleanText.length,
+        responseLength: finalResponse.length,
+        finishReason: meta.finishReason,
+        completionTokens: meta.completionTokens,
+        programmingLanguage: programmingLanguage || 'not specified',
+        requestId: this.requestCount
+      });
+
+      return {
+        response: finalResponse,
+        metadata: {
+          skill: activeSkill,
+          programmingLanguage,
+          processingTime: Date.now() - startTime,
+          requestId: this.requestCount,
+          usedFallback: false,
+          isImageAnalysis: true,
+          finishReason: meta.finishReason,
+          completionTokens: meta.completionTokens
+        }
+      };
+    } catch (error) {
+      this.errorCount++;
+      logger.error('Stage 2 solve failed', {
+        error: error.message,
+        activeSkill,
+        requestId: this.requestCount
+      });
       throw error;
     }
   }
@@ -260,21 +437,27 @@ class LLMService {
       const fenceTagMap = { cpp: 'cpp', c: 'c', python: 'python', java: 'java', javascript: 'javascript', js: 'javascript' };
       const fenceTag = fenceTagMap[norm] || norm || 'text';
 
-      // Only fill in the language tag for UNTAGGED fences. Leave explicitly
-      // tagged blocks (json, bash, diff, etc.) alone so we don't mislabel
-      // legitimate non-solution snippets (AUDIT M7).
-      const replacedBackticks = text.replace(/```([^\n]*)\n/g, (match, info) => {
+      // Fill in the language tag ONLY on untagged OPENING fences. A single scan
+      // over every fence (``` or ~~~) in document order keeps an open/close
+      // toggle that flips on each fence: the 1st fence opens a block, the 2nd
+      // closes it, and so on. Closing fences MUST stay exactly as the model
+      // wrote them (a bare ```): a closing fence carrying an info string is not
+      // a valid close in CommonMark, so tagging one leaves the block
+      // unterminated and swallows whatever follows (e.g. the Time/Space line).
+      // The previous two-pass version tagged every empty-info fence regardless
+      // of position, silently corrupting the closing fence of every
+      // language-enforced solution. Explicitly tagged opens (json, bash, diff,
+      // …) are still left alone so we don't mislabel non-solution snippets
+      // (AUDIT M7).
+      let inside = false;
+      return text.replace(/(```|~~~)([^\n]*)\n/g, (match, fence, info) => {
+        const isOpening = !inside;
+        inside = !inside; // flip on every fence, opening or closing
+        if (!isOpening) return match; // closing fence: never rewrite
         const current = (info || '').trim();
         if (current.length === 0) return '```' + fenceTag + '\n';
-        return match;
+        return match; // opening fence already tagged
       });
-
-      const normalizedTildes = replacedBackticks.replace(/~~~([^\n]*)\n/g, (match, info) => {
-        const current = (info || '').trim();
-        if (current.length === 0) return '```' + fenceTag + '\n';
-        return match;
-      });
-      return normalizedTildes;
     } catch (_) {
       return text;
     }
@@ -502,7 +685,13 @@ ABSOLUTE RULES:`;
   async executeRequest(messages, isVision = false, options = {}) {
     const sessionManager = require('../managers/session.manager');
     const mode = sessionManager.getResponseMode();
-    const maxTokens = this.maxTokensForMode(mode, isVision);
+    // Callers may pin an explicit budget (e.g. the transcription stage has its
+    // own empirically-derived cap that is unrelated to the response-mode
+    // simple/medium/complex mapping). When absent, fall back to the mode-based
+    // budget so every existing caller behaves exactly as before (non-breaking).
+    const maxTokens = (options && Number.isFinite(options.maxTokens))
+      ? options.maxTokens
+      : this.maxTokensForMode(mode, isVision);
 
     // Fast model rotation pool — each model has independent rate limits on Groq free tier.
     // Single source of truth: llm.groq.models in config. No inline fallback pool —
