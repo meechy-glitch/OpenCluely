@@ -111,6 +111,40 @@ def _loop_target_names(loop):
     return out
 
 
+def _param_names(func):
+    a = func.args
+    names = set()
+    for grp in (getattr(a, 'posonlyargs', []), a.args, a.kwonlyargs):
+        for arg in grp:
+            names.add(arg.arg)
+    if a.vararg:
+        names.add(a.vararg.arg)
+    if a.kwarg:
+        names.add(a.kwarg.arg)
+    return names
+
+
+def _logical_assignments(stmt):
+    """(name, rhs_node) pairs this statement binds as a bare NAME, expanding a
+    tuple-unpack `a, b = x, y` into [(a, x), (b, y)] -- i.e. treat co-assignment
+    as two separate logical assignments. Only fresh-value name bindings qualify:
+    subscript targets (`c[i] = ...`) and AugAssign (`w -= ...`) are excluded
+    because they aren't a standalone recomputation of the name we can replay."""
+    out = []
+    if not isinstance(stmt, ast.Assign):
+        return out
+    for tgt in stmt.targets:
+        if isinstance(tgt, ast.Name):
+            out.append((tgt.id, stmt.value))
+        elif (isinstance(tgt, (ast.Tuple, ast.List))
+              and isinstance(stmt.value, (ast.Tuple, ast.List))
+              and len(tgt.elts) == len(stmt.value.elts)):
+            for t_el, v_el in zip(tgt.elts, stmt.value.elts):
+                if isinstance(t_el, ast.Name):
+                    out.append((t_el.id, v_el))
+    return out
+
+
 # ---- detection --------------------------------------------------------------
 
 def _find_loop_and_return(func):
@@ -128,21 +162,29 @@ def _find_loop_and_return(func):
 
 
 def _backward_slice(body, i_R, R):
-    """Indices (forward order) of loop-body direct-child simple assignments that
-    compute R's value at index i_R. Returns (indices, names_referenced)."""
+    """Replay units (forward order) that recompute R's value at index i_R, plus
+    the names those units read. A unit is a 4-tuple (idx, kind, name, rhs):
+      kind 'stmt'  -> replay body[idx] verbatim (a single-name `name = expr`)
+      kind 'synth' -> synthesize `name = <src(rhs)>` (tuple-unpack component:
+                      there is no standalone statement to replay).
+    Tracing follows tuple-unpack edges, so a value copied in via `a, b = x, y`
+    is sliced back through its specific RHS element (e.g. b <- y)."""
     needed = {R}
-    chosen = []
-    for idx in range(i_R, -1, -1):
-        tgt = _simple_name_target(body[idx])
-        if tgt is not None and tgt in needed:
-            chosen.append(idx)
-            needed.discard(tgt)
-            needed |= _names_used(body[idx].value)
-    chosen.sort()
+    units = []
     referenced = set()
-    for idx in chosen:
-        referenced |= _names_used(body[idx].value)
-    return chosen, referenced
+    for idx in range(i_R, -1, -1):
+        stmt = body[idx]
+        for name, rhs in _logical_assignments(stmt):
+            if name in needed:
+                single = (isinstance(stmt, ast.Assign) and len(stmt.targets) == 1
+                          and isinstance(stmt.targets[0], ast.Name))
+                units.append((idx, 'stmt' if single else 'synth', name, rhs))
+                needed.discard(name)
+                used = _names_used(rhs)
+                needed |= used
+                referenced |= used
+    units.sort(key=lambda u: u[0])
+    return units, referenced
 
 
 def _detect(func):
@@ -153,14 +195,16 @@ def _detect(func):
     returned = [e.id for e in ret.value.elts]
     body = loop.body
 
-    # last direct-child bare-name assignment index per returned name
+    # last direct-child logical-assignment index per returned name (a tuple
+    # co-assignment counts as a logical assignment of each of its names).
     last_assign_idx = {}
     for idx, stmt in enumerate(body):
-        tgt = _simple_name_target(stmt)
-        if tgt in returned:
-            last_assign_idx[tgt] = idx
+        for name, _rhs in _logical_assignments(stmt):
+            if name in returned:
+                last_assign_idx[name] = idx
 
     loop_targets = _loop_target_names(loop)
+    params = _param_names(func)
     qualifying = []
 
     for R in returned:
@@ -168,26 +212,45 @@ def _detect(func):
             continue
         i_R = last_assign_idx[R]
 
-        # (b) some other returned name M is written after i_R in the loop body
+        units, referenced = _backward_slice(body, i_R, R)
+        # Every (body_index, name) R's derivation reads, tagged by where it reads.
+        reads = [(idx, nm) for (idx, _k, _n, rhs) in units for nm in _names_used(rhs)]
+
+        # (b) DATA-FLOW staleness (replaces the old statement-order check):
+        # another returned name M is READ by R's dependency chain at a point
+        # strictly BEFORE M's LAST write in the loop -- so R's value was computed
+        # from a non-final M. This catches Shape A/B (R's assignment is physically
+        # late, but the READ of M in its chain was early) and subsumes Shape C.
         moved = []
         for M in returned:
             if M == R:
                 continue
-            for j in range(i_R + 1, len(body)):
-                if M in _names_written(body[j]):
-                    moved.append(M)
-                    break
+            m_writes = [j for j in range(len(body)) if M in _names_written(body[j])]
+            if not m_writes:
+                continue
+            m_last = max(m_writes)
+            if any(nm == M and ridx < m_last for (ridx, nm) in reads):
+                moved.append(M)
         if not moved:
             continue
 
-        slice_idx, referenced = _backward_slice(body, i_R, R)
-
-        # (d) R must be a pure re-derivation: its slice must NOT reference R
+        # (d) R must be a pure re-derivation: its slice must NOT reference R.
+        # UNCHANGED from the Shape-C version, and now load-bearing -- it is the
+        # sole guard against self-referential accumulators like gradient descent
+        # `w = w - lr*grad_w` now that positional ordering no longer gates (b).
         if R in referenced:
             continue
         # (c) slice must reference at least one moved M
         M_hits = [M for M in moved if M in referenced]
         if not M_hits:
+            continue
+        # (f) R must derive from external INPUT (a parameter), not be a pure
+        # function of the returned state alone. Blocks the legitimate
+        # snapshot/lag pattern `prev = curr; curr = step(curr); return prev, curr`
+        # and mutual recurrences, where R intentionally captures a pre-update
+        # value and must NOT be refreshed. K-Means labels always read the input
+        # dataset parameter; a snapshot/recurrence reads no fresh input.
+        if not (referenced & params):
             continue
         # (e) no loop-target leakage into the replayed slice
         if referenced & loop_targets:
@@ -199,7 +262,7 @@ def _detect(func):
         if R in rewritten_after or any(M in rewritten_after for M in M_hits):
             continue
 
-        qualifying.append((R, slice_idx))
+        qualifying.append((R, units))
 
     if len(qualifying) != 1:
         return None  # 0 -> not detected; >1 -> ambiguous -> fail safe
@@ -237,7 +300,7 @@ def repair(source):
         res = _detect(func)
         if res is None:
             continue
-        ret, slice_idx, body = res
+        ret, units, body = res
 
         ret_line_idx = ret.lineno - 1
         if ret_line_idx < 0 or ret_line_idx >= len(lines):
@@ -245,8 +308,12 @@ def repair(source):
         indent = _indent_of(lines[ret_line_idx])
 
         replay_blocks = []
-        for idx in slice_idx:
-            block = _reindent_segment(lines, body[idx], indent)
+        for idx, kind, name, rhs in units:
+            if kind == 'stmt':
+                block = _reindent_segment(lines, body[idx], indent)
+            else:  # 'synth': tuple-unpack component -> `name = <src(rhs)>`
+                rhs_src = ast.get_source_segment(source, rhs)
+                block = None if not rhs_src else indent + name + " = " + rhs_src.strip()
             if block is None:
                 return False, source, "segment_extract_failed"
             replay_blocks.append(block)
