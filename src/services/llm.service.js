@@ -167,13 +167,23 @@ class LLMService {
 
   buildTranscriptionMessages(imageDataUrl) {
     // Minimal, skill-agnostic prompt. No system prompt at all.
+    // Preserve any code template/starter signature in the image VERBATIM. The
+    // prior "no code" instruction stripped provided templates ~75% of the time
+    // (8/8 correlation), dropping e.g. `test_size: float | int = 0.2` so the
+    // solver fell back to a library default instead of the given value. The
+    // reason "no code" existed — stop the vision model WRITING its own solution
+    // during transcription (tied to the earlier fence-corruption fix) — is kept
+    // by retaining "no analysis, no solution, and no code of your own", which
+    // forbids generated code AND analysis without suppressing the starter code
+    // the user was actually shown. (An earlier draft dropped "no analysis" too,
+    // which made Stage-1 emit verbose problem-analysis and truncate at the cap.)
     return [
       {
         role: 'user',
         content: [
           {
             type: 'text',
-            text: 'Extract the problem statement from this image exactly as written. Output only the text, no analysis, no solution, no code.'
+            text: 'Extract the problem statement from this image exactly as written, including any code template, starter code, or function signature shown, reproduced verbatim. Output only the text, no analysis, no solution, and no code of your own.'
           },
           { type: 'image_url', image_url: { url: imageDataUrl } }
         ]
