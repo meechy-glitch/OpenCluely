@@ -260,6 +260,9 @@
       .message.assistant pre {
         background: rgba(0, 0, 0, 0.4);
         padding: 8px 12px;
+        /* Reserve the top-right column so wrapped lines don't run under the
+           absolutely-positioned Copy button (top:8px right:8px, ~56px wide). */
+        padding-right: 60px;
         border-radius: 6px;
         font-family: 'Monaco', 'Menlo', monospace;
         font-size: 11px;
@@ -276,6 +279,16 @@
         padding: 0;
         border-radius: 0;
         display: block;
+        /* Wrap long lines within the snippet instead of overflowing. Prism's
+           theme forces white-space:pre / word-break:normal on
+           code[class*="language-"], which defeats the pre's pre-wrap; combined
+           with the .chat-messages overflow-x:hidden ancestor that clips the
+           spill, long lines (e.g. a 140-char typed signature) become
+           unreachable. Higher specificity here (0,2,2 > Prism's 0,1,1) restores
+           wrapping without !important. pre-wrap keeps indentation intact. */
+        white-space: pre-wrap;
+        word-break: break-word;
+        overflow-wrap: break-word;
       }
 
       /* Copy button in code blocks */
