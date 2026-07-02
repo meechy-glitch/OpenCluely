@@ -1,10 +1,13 @@
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
+const logger = require('./src/core/logger').createServiceLogger('PromptLoader');
 
 class PromptLoader {
   constructor() {
     this.prompts = new Map();
     this.promptsLoaded = false;
+    this.promptMtimes = new Map(); // skill -> last-seen file mtimeMs
     this.skillPromptSent = new Set();
     // Focus only on DSA
     this.skillsRequiringProgrammingLanguage = ['dsa'];
@@ -14,28 +17,46 @@ class PromptLoader {
    * Load all skill prompts from the prompts directory
    */
   loadPrompts() {
-    if (this.promptsLoaded) {
-      return;
-    }
-
+    // NOT a load-once guard anymore. The old `if (this.promptsLoaded) return`
+    // cached dsa.md for the whole process lifetime, so a prompt edit only took
+    // effect after a full app restart — and silently served the stale version
+    // until then (undermining every "restarted, so the edit is live" claim).
+    // Now: stat the file each call and reload only when its mtime changes (dev
+    // hot-edits apply immediately; a packaged build whose files never change
+    // pays one stat and never reloads). Every (re)load logs a content hash at
+    // warn level (persisted to disk) so the live prompt version is auditable
+    // after the fact, not just visible in the terminal at solve time.
     const promptsDir = path.join(__dirname, 'prompts');
-    
+
     try {
       const files = fs.readdirSync(promptsDir);
-      
+
       for (const file of files) {
-        if (file.endsWith('.md')) {
-          const skillName = path.basename(file, '.md');
-          if (skillName !== 'dsa') continue; // only keep DSA
-          const filePath = path.join(promptsDir, file);
-          const promptContent = fs.readFileSync(filePath, 'utf8');
-          
-          this.prompts.set(skillName, promptContent);
+        if (!file.endsWith('.md')) continue;
+        const skillName = path.basename(file, '.md');
+        if (skillName !== 'dsa') continue; // only keep DSA
+
+        const filePath = path.join(promptsDir, file);
+        const mtimeMs = fs.statSync(filePath).mtimeMs;
+        if (this.prompts.has(skillName) && this.promptMtimes.get(skillName) === mtimeMs) {
+          continue; // unchanged on disk — keep the cached copy
         }
+
+        const promptContent = fs.readFileSync(filePath, 'utf8');
+        this.prompts.set(skillName, promptContent);
+        this.promptMtimes.set(skillName, mtimeMs);
+
+        const sha = crypto.createHash('sha256').update(promptContent).digest('hex').slice(0, 12);
+        logger.warn('Skill prompt loaded from disk', {
+          skill: skillName,
+          sha256: sha,
+          bytes: promptContent.length,
+          mtime: new Date(mtimeMs).toISOString()
+        });
       }
-      
+
       this.promptsLoaded = true;
-      
+
     } catch (error) {
       console.error('Error loading skill prompts:', error);
       throw new Error(`Failed to load skill prompts: ${error.message}`);
@@ -49,9 +70,9 @@ class PromptLoader {
    * @returns {string|null} The system prompt content or null if not found
    */
   getSkillPrompt(skillName, programmingLanguage = null) {
-    if (!this.promptsLoaded) {
-      this.loadPrompts();
-    }
+    // Always run the cheap freshness check so on-disk edits are picked up
+    // without an app restart (see loadPrompts).
+    this.loadPrompts();
 
     const normalizedSkillName = this.normalizeSkillName(skillName);
     let promptContent = this.prompts.get(normalizedSkillName);
