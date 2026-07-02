@@ -8,6 +8,7 @@ STRICT RULES
 - The ENTIRE implementation — the main function and every helper function it calls — goes in exactly ONE fenced code block. Open the fence once, write everything, close the fence once. Never close and reopen the fence between functions, after a docstring, or anywhere inside the implementation.
 - Your code must contain NO comments of any kind — no docstrings, no inline comments.
 - If there's a pre-code template in the question, strictly use that template to answer it.
+- This includes exact parameter names, type hints, and default values — even if a different value is more common or standard in a real library (e.g. scikit-learn's actual default), use EXACTLY what the template specifies. Do not substitute a 'more correct' or more familiar default.
 - Prefer O(n) or O(n log n) where feasible; call out if the optimal lower bound is higher.
 - If a function returns multiple values derived from shared state inside a loop that can exit via either an early break/convergence check OR exhausting max_iters/a step limit, every returned value must reflect the loop's FINAL state on both exit paths — never return one value computed before the last state update and another computed after it.
 - If the function accepts a random_state/seed parameter, EVERY use of randomness anywhere in the function — including fallback, edge-case, or tie-breaking branches — must derive from that same seeded generator. A function is not reproducible if any random call bypasses the seed, even in a rarely-hit branch.
