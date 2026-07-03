@@ -62,6 +62,67 @@ function cleanup() {
   }
 }
 
+// Shared Whisper transcription step: upload a WAV to Groq Whisper, rotating API
+// keys on 429 and escalating a consecutive-failure streak to the UI. Extracted
+// VERBATIM from the sox worker's close handler (pure extraction, no behavior
+// change) so the future getDisplayMedia path -- which produces its own WAV -- can
+// call the exact same, tested upload/rotation/error-handling logic. Reads and
+// mutates the same module state (currentClientIndex, consecutiveSttErrors,
+// sessionStartTime) exactly as the inline version did.
+async function transcribeWav(wavPath) {
+  try {
+    if (fs.existsSync(wavPath)) {
+      const stats = fs.statSync(wavPath);
+      if (stats.size > 2000) { // Check if it's not basically empty (WAV headers are ~44 bytes)
+        log('debug', 'Uploading audio to Groq Whisper...', { size: stats.size });
+
+        process.send({ type: 'interim-transcription', text: 'Transcribing...' });
+
+        const transcription = await groqClients[currentClientIndex].audio.transcriptions.create({
+          file: fs.createReadStream(wavPath),
+          model: 'whisper-large-v3-turbo',
+          response_format: 'text',
+          language: 'en'
+        }, {
+          // Bound the request so a hung connection can't wedge the serial
+          // recording loop forever (AUDIT M9).
+          timeout: 60000
+        });
+
+        if (transcription && transcription.trim().length > 0) {
+          const dur = Date.now() - sessionStartTime;
+          log('info', 'Final transcription', { text: transcription.trim(), sessionDuration: `${dur}ms` });
+          process.send({ type: 'transcription', text: transcription.trim() });
+        }
+        // A completed transcription request (even an empty result) means STT
+        // is healthy again — clear the failure streak.
+        consecutiveSttErrors = 0;
+      }
+    }
+  } catch (err) {
+    log('error', 'Groq transcription failed', { error: err.message });
+
+    // If we hit a rate limit, rotate to the next key automatically. Rate limits
+    // are transient, so they don't count toward the outage streak.
+    if (err.status === 429 || (err.message && err.message.includes('429'))) {
+      currentClientIndex = (currentClientIndex + 1) % groqClients.length;
+      log('warn', `Rate limit hit! Rotating to API Key Index ${currentClientIndex}`);
+    } else {
+      consecutiveSttErrors++;
+      if (consecutiveSttErrors >= 3) {
+        // Persistent failure (bad key, network down, model gone): tell the
+        // service so the UI can show a "not transcribing" state.
+        process.send({ type: 'error', error: `Transcription failing: ${err.message}` });
+      }
+    }
+
+    // We don't stop recording on API error, we just keep looping unless it's fatal
+  } finally {
+    // Always remove the transient capture file so the temp dir doesn't grow.
+    try { fs.unlinkSync(wavPath); } catch (_) {}
+  }
+}
+
 async function runRecordingLoop() {
   if (!isRecording) return;
 
@@ -104,58 +165,9 @@ async function runRecordingLoop() {
       log('warn', `sox exited with code ${code}`);
     }
 
-    // Process the file
-    try {
-      if (fs.existsSync(tempWavPath)) {
-        const stats = fs.statSync(tempWavPath);
-        if (stats.size > 2000) { // Check if it's not basically empty (WAV headers are ~44 bytes)
-          log('debug', 'Uploading audio to Groq Whisper...', { size: stats.size });
-
-          process.send({ type: 'interim-transcription', text: 'Transcribing...' });
-
-          const transcription = await groqClients[currentClientIndex].audio.transcriptions.create({
-            file: fs.createReadStream(tempWavPath),
-            model: 'whisper-large-v3-turbo',
-            response_format: 'text',
-            language: 'en'
-          }, {
-            // Bound the request so a hung connection can't wedge the serial
-            // recording loop forever (AUDIT M9).
-            timeout: 60000
-          });
-
-          if (transcription && transcription.trim().length > 0) {
-            const dur = Date.now() - sessionStartTime;
-            log('info', 'Final transcription', { text: transcription.trim(), sessionDuration: `${dur}ms` });
-            process.send({ type: 'transcription', text: transcription.trim() });
-          }
-          // A completed transcription request (even an empty result) means STT
-          // is healthy again — clear the failure streak.
-          consecutiveSttErrors = 0;
-        }
-      }
-    } catch (err) {
-      log('error', 'Groq transcription failed', { error: err.message });
-
-      // If we hit a rate limit, rotate to the next key automatically. Rate limits
-      // are transient, so they don't count toward the outage streak.
-      if (err.status === 429 || (err.message && err.message.includes('429'))) {
-        currentClientIndex = (currentClientIndex + 1) % groqClients.length;
-        log('warn', `Rate limit hit! Rotating to API Key Index ${currentClientIndex}`);
-      } else {
-        consecutiveSttErrors++;
-        if (consecutiveSttErrors >= 3) {
-          // Persistent failure (bad key, network down, model gone): tell the
-          // service so the UI can show a "not transcribing" state.
-          process.send({ type: 'error', error: `Transcription failing: ${err.message}` });
-        }
-      }
-
-      // We don't stop recording on API error, we just keep looping unless it's fatal
-    } finally {
-      // Always remove the transient capture file so the temp dir doesn't grow.
-      try { fs.unlinkSync(tempWavPath); } catch (_) {}
-    }
+    // Upload + transcribe this capture via the shared Whisper step. Extracted
+    // verbatim (see transcribeWav) so the future getDisplayMedia path can reuse it.
+    await transcribeWav(tempWavPath);
 
     // Loop!
     if (isRecording) {
