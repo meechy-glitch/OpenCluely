@@ -4,100 +4,146 @@
   <meta charset="utf-8" />
   <style>
     body { font-family: -apple-system, Menlo, monospace; padding: 24px; background: #111; color: #eee; }
-    button { font-size: 18px; padding: 14px 22px; margin: 12px 0; cursor: pointer; }
-    pre { background: #000; padding: 14px; border-radius: 6px; white-space: pre-wrap; font-size: 13px; }
+    button { font-size: 17px; padding: 12px 20px; margin: 8px 8px 8px 0; cursor: pointer; }
+    pre { background: #000; padding: 12px; border-radius: 6px; white-space: pre-wrap; font-size: 13px; }
     b { color: #64ffda; }
+    #status { color: #9cf; }
   </style>
 </head>
 <body>
-  <h2>getDisplayMedia loopback → 16kHz mono WAV (fixed 15s capture)</h2>
-  <p>1) Click <b>Capture</b> &nbsp; 2) <b>Allow</b> the Screen Recording prompt (first time only)
-     &nbsp; 3) play audio through your speakers for the 15s window.</p>
-  <button id="go">▶ Capture 15 seconds of system audio</button>
-  <pre id="out">idle</pre>
+  <h2>getDisplayMedia loopback → RMS VAD → per-utterance 16kHz mono WAVs</h2>
+  <p>1) Click <b>Start</b> &nbsp; 2) <b>Allow</b> the Screen Recording prompt (first time)
+     &nbsp; 3) play conversational audio (pauses, multiple sentences). Each detected utterance
+     is written to <b>/tmp/loopback_utt_N.wav</b>. Click <b>Stop</b> when done.</p>
+  <button id="start">▶ Start listening</button>
+  <button id="stop" disabled>■ Stop</button>
+  <pre id="status">idle</pre>
+  <pre id="log"></pre>
 
   <script>
     const fs = require('fs');
-    const OUT = '/tmp/loopback_test.wav';
-    const el = document.getElementById('out');
-    const TARGET_RATE = 16000;   // what Whisper / transcribeWav expect
-    const CAPTURE_MS = 15000;
+    const TARGET_RATE = 16000;           // Whisper / transcribeWav target
+    const FRAME = 1024;                  // ScriptProcessor buffer @16kHz = 64ms/frame
+    const FRAME_MS = (FRAME / TARGET_RATE) * 1000;
 
-    // Correct 16-bit PCM mono WAV (44-byte header + samples). Written explicitly,
-    // not guessed — so the file is a valid .wav any player can open.
+    // ---- VAD KNOBS (mirroring sox `silence 1 0.1 1% 1 0.99 1%`) ----
+    const RMS_THRESHOLD  = 0.01;   // ~sox "1%": frame RMS >= this = speech, below = silence
+    const START_FRAMES   = 2;      // consecutive speech frames to BEGIN an utterance (~128ms; ~sox's 0.1s)
+    const SILENCE_HANG_MS = 700;   // continuous silence that ENDS an utterance (sox uses ~990ms; shorter=more splits)
+    const PREROLL_MS     = 200;    // audio kept BEFORE the detected onset, so attacks aren't clipped
+    const MIN_UTTER_MS   = 300;    // utterances shorter than this are discarded as noise/clicks
+    const PREROLL_FRAMES = Math.max(1, Math.round(PREROLL_MS / FRAME_MS));
+    const KEEP_TAIL_FRAMES = 2;    // trailing-silence frames to keep on finalize (~128ms), rest trimmed
+
+    const logEl = document.getElementById('log');
+    const statusEl = document.getElementById('status');
+    const startBtn = document.getElementById('start');
+    const stopBtn = document.getElementById('stop');
+    const log = (m) => { logEl.textContent += m + '\n'; };
+
+    function rmsOf(frame) { let s = 0; for (let i = 0; i < frame.length; i++) s += frame[i] * frame[i]; return Math.sqrt(s / frame.length); }
+
     function encodeWav16Mono(float32, sampleRate) {
-      const n = float32.length;
-      const buf = new ArrayBuffer(44 + n * 2);
-      const dv = new DataView(buf);
-      const str = (off, s) => { for (let i = 0; i < s.length; i++) dv.setUint8(off + i, s.charCodeAt(i)); };
+      const n = float32.length, buf = new ArrayBuffer(44 + n * 2), dv = new DataView(buf);
+      const str = (o, s) => { for (let i = 0; i < s.length; i++) dv.setUint8(o + i, s.charCodeAt(i)); };
       str(0, 'RIFF'); dv.setUint32(4, 36 + n * 2, true); str(8, 'WAVE');
-      str(12, 'fmt '); dv.setUint32(16, 16, true);       // fmt chunk size
-      dv.setUint16(20, 1, true);                          // audioFormat = PCM
-      dv.setUint16(22, 1, true);                          // channels = mono
-      dv.setUint32(24, sampleRate, true);                 // sample rate
-      dv.setUint32(28, sampleRate * 2, true);             // byteRate = rate*1ch*2bytes
-      dv.setUint16(32, 2, true);                          // blockAlign = 1ch*2bytes
-      dv.setUint16(34, 16, true);                         // bits per sample
+      str(12, 'fmt '); dv.setUint32(16, 16, true); dv.setUint16(20, 1, true); dv.setUint16(22, 1, true);
+      dv.setUint32(24, sampleRate, true); dv.setUint32(28, sampleRate * 2, true);
+      dv.setUint16(32, 2, true); dv.setUint16(34, 16, true);
       str(36, 'data'); dv.setUint32(40, n * 2, true);
       let off = 44;
-      for (let i = 0; i < n; i++) {
-        let s = Math.max(-1, Math.min(1, float32[i]));
-        dv.setInt16(off, s < 0 ? s * 0x8000 : s * 0x7FFF, true);
-        off += 2;
-      }
+      for (let i = 0; i < n; i++) { let v = Math.max(-1, Math.min(1, float32[i])); dv.setInt16(off, v < 0 ? v * 0x8000 : v * 0x7FFF, true); off += 2; }
       return Buffer.from(buf);
     }
 
-    document.getElementById('go').onclick = async () => {
-      el.textContent = 'requesting… Allow the prompt, then play audio for 15s';
-      let stream;
+    // ---- state machine ----
+    let ctx, srcNode, proc, muteNode, stream, listening = false;
+    let state = 'idle';       // 'idle' | 'recording'
+    let aboveCount = 0;       // consecutive speech frames while idle
+    let silenceMs = 0;        // accumulated trailing silence while recording
+    let uttFrames = [];       // frames of the current utterance
+    let preroll = [];         // recent-frames ring buffer while idle
+    let uttIndex = 0;
+    let elapsedMs = 0, statusTick = 0;
+
+    function onFrame(frame) {
+      const r = rmsOf(frame);
+      const speech = r >= RMS_THRESHOLD;
+      elapsedMs += FRAME_MS;
+
+      if (state === 'idle') {
+        preroll.push(frame); if (preroll.length > PREROLL_FRAMES) preroll.shift();
+        if (speech) {
+          aboveCount++;
+          if (aboveCount >= START_FRAMES) {
+            state = 'recording'; uttFrames = preroll.slice(); preroll = []; silenceMs = 0; aboveCount = 0;
+            log(`[${(elapsedMs / 1000).toFixed(2)}s] utterance start`);
+          }
+        } else { aboveCount = 0; }
+      } else { // recording
+        uttFrames.push(frame);
+        if (speech) silenceMs = 0;
+        else {
+          silenceMs += FRAME_MS;
+          if (silenceMs >= SILENCE_HANG_MS) { finalize(); }
+        }
+      }
+
+      if ((statusTick++ % 4) === 0) {
+        statusEl.textContent = `state=${state}  rms=${r.toFixed(4)} (thr ${RMS_THRESHOLD})  ` +
+          (state === 'recording' ? `trailingSilence=${silenceMs.toFixed(0)}ms  ` : '') +
+          `utterances=${uttIndex}`;
+      }
+    }
+
+    function finalize() {
+      // trim trailing silence (keep a short tail); measure duration
+      let frames = uttFrames;
+      const trailingSilenceFrames = Math.round(silenceMs / FRAME_MS);
+      const trim = Math.max(0, trailingSilenceFrames - KEEP_TAIL_FRAMES);
+      if (trim > 0) frames = frames.slice(0, frames.length - trim);
+      let total = 0; frames.forEach(f => total += f.length);
+      const durMs = (total / TARGET_RATE) * 1000;
+
+      state = 'idle'; uttFrames = []; silenceMs = 0; preroll = [];
+
+      if (durMs < MIN_UTTER_MS) { log(`  ...discarded (${durMs.toFixed(0)}ms < ${MIN_UTTER_MS}ms min)`); return; }
+      const merged = new Float32Array(total); let o = 0; frames.forEach(f => { merged.set(f, o); o += f.length; });
+      uttIndex++;
+      const path = `/tmp/loopback_utt_${uttIndex}.wav`;
+      fs.writeFileSync(path, encodeWav16Mono(merged, TARGET_RATE));
+      log(`  ...utterance ${uttIndex}: ${(durMs / 1000).toFixed(2)}s -> ${path}`);
+    }
+
+    startBtn.onclick = async () => {
+      startBtn.disabled = true;
+      logEl.textContent = ''; statusEl.textContent = 'requesting… Allow the prompt';
       try {
         stream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true });
-      } catch (e) { el.textContent = 'getDisplayMedia error: ' + e.name + ': ' + e.message; return; }
+      } catch (e) { statusEl.textContent = 'getDisplayMedia error: ' + e.name + ': ' + e.message; startBtn.disabled = false; return; }
+      const at = stream.getAudioTracks();
+      if (at.length === 0) { statusEl.textContent = 'NO AUDIO TRACK — loopback failed'; stream.getTracks().forEach(t => t.stop()); startBtn.disabled = false; return; }
+      stream.getVideoTracks().forEach(t => t.stop());
 
-      const audioTracks = stream.getAudioTracks();
-      if (audioTracks.length === 0) {
-        el.textContent = 'NO AUDIO TRACK — loopback produced no system-audio track.';
-        stream.getTracks().forEach(t => t.stop());
-        return;
-      }
-      stream.getVideoTracks().forEach(t => t.stop());   // don't need the mandated video track
+      ctx = new AudioContext({ sampleRate: TARGET_RATE });   // Web Audio resamples 48k -> 16k
+      srcNode = ctx.createMediaStreamSource(new MediaStream([at[0]]));
+      proc = ctx.createScriptProcessor(FRAME, 1, 1);
+      muteNode = ctx.createGain(); muteNode.gain.value = 0;  // pull graph without echoing to speakers
+      state = 'idle'; aboveCount = 0; silenceMs = 0; uttFrames = []; preroll = []; uttIndex = 0; elapsedMs = 0;
+      proc.onaudioprocess = (ev) => onFrame(new Float32Array(ev.inputBuffer.getChannelData(0)));
+      srcNode.connect(proc); proc.connect(muteNode); muteNode.connect(ctx.destination);
+      listening = true; stopBtn.disabled = false;
+      log(`listening at ${ctx.sampleRate}Hz mono — play conversational audio now`);
+    };
 
-      // Web Audio does the 48kHz -> 16kHz resample: a 16kHz AudioContext resamples
-      // the MediaStreamSource into its graph. We collect the mono input frames.
-      const audioStream = new MediaStream([audioTracks[0]]);
-      const ctx = new AudioContext({ sampleRate: TARGET_RATE });
-      const src = ctx.createMediaStreamSource(audioStream);
-      const proc = ctx.createScriptProcessor(4096, 1, 1);
-      const mute = ctx.createGain(); mute.gain.value = 0;   // pull the graph without echoing to speakers
-      const chunks = [];
-      proc.onaudioprocess = (ev) => { chunks.push(new Float32Array(ev.inputBuffer.getChannelData(0))); };
-      src.connect(proc); proc.connect(mute); mute.connect(ctx.destination);
-      el.textContent = 'CAPTURING ' + (CAPTURE_MS / 1000) + 's at ' + ctx.sampleRate + 'Hz mono… play audio NOW';
-
-      setTimeout(async () => {
-        proc.disconnect(); mute.disconnect(); src.disconnect();
-        audioTracks[0].stop();
-        await ctx.close();
-
-        let total = 0; chunks.forEach(c => total += c.length);
-        const merged = new Float32Array(total);
-        let o = 0; chunks.forEach(c => { merged.set(c, o); o += c.length; });
-        const wav = encodeWav16Mono(merged, TARGET_RATE);
-        fs.writeFileSync(OUT, wav);
-
-        let peak = 0, rms = 0;
-        for (let i = 0; i < merged.length; i++) { const a = Math.abs(merged[i]); if (a > peak) peak = a; rms += merged[i] * merged[i]; }
-        rms = Math.sqrt(rms / (merged.length || 1));
-
-        el.textContent = JSON.stringify({
-          file: OUT, format: 'WAV PCM 16-bit', sampleRate: TARGET_RATE, channels: 1,
-          samples: total, seconds: +(total / TARGET_RATE).toFixed(2), fileBytes: wav.length,
-          peakAmplitude: +peak.toFixed(4), rms: +rms.toFixed(4),
-          silenceLikely: peak < 0.001,
-          trackLabel: audioTracks[0].label, trackSettings: audioTracks[0].getSettings()
-        }, null, 2);
-      }, CAPTURE_MS);
+    stopBtn.onclick = async () => {
+      if (!listening) return;
+      listening = false; stopBtn.disabled = true;
+      if (state === 'recording') { silenceMs = SILENCE_HANG_MS; finalize(); }  // flush in-progress utterance
+      try { proc.disconnect(); muteNode.disconnect(); srcNode.disconnect(); } catch (_) {}
+      try { stream.getTracks().forEach(t => t.stop()); await ctx.close(); } catch (_) {}
+      statusEl.textContent = `stopped — ${uttIndex} utterance(s) written to /tmp/loopback_utt_N.wav`;
+      startBtn.disabled = false;
     };
   </script>
 </body>
