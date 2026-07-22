@@ -12,6 +12,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const windowGapInput = document.getElementById('windowGap');
     const codingLanguageSelect = document.getElementById('codingLanguage');
     const activeSkillSelect = document.getElementById('activeSkill');
+    const audioSourceSelect = document.getElementById('audioSource');
     const storyBankInput = document.getElementById('storyBank');
     const iconGrid = document.getElementById('iconGrid');
 
@@ -79,6 +80,9 @@ document.addEventListener('DOMContentLoaded', () => {
         
         if (settings.activeSkill && activeSkillSelect) activeSkillSelect.value = settings.activeSkill;
 
+        // Default to microphone if unset (fully backward compatible).
+        if (audioSourceSelect) audioSourceSelect.value = settings.audioSource || 'mic';
+
         // Story bank loads verbatim (may legitimately be empty).
         if (storyBankInput && typeof settings.storyBank === 'string') storyBankInput.value = settings.storyBank;
 
@@ -94,6 +98,10 @@ document.addEventListener('DOMContentLoaded', () => {
                 }
             });
         }
+
+        // Values above were set on the (now hidden) native selects; refresh the
+        // custom dropdown triggers so their visible labels match.
+        if (window.__refreshCustomSelects) window.__refreshCustomSelects();
     };
 
     // Load settings when window opens
@@ -111,6 +119,7 @@ document.addEventListener('DOMContentLoaded', () => {
     window.electronAPI.onCodingLanguageChanged((event, data) => {
             if (data && data.language && codingLanguageSelect) {
                 codingLanguageSelect.value = data.language;
+                if (window.__refreshCustomSelects) window.__refreshCustomSelects();
                 console.log('Language updated from overlay window:', data.language);
             }
     });
@@ -125,6 +134,7 @@ document.addEventListener('DOMContentLoaded', () => {
         if (windowGapInput) settings.windowGap = windowGapInput.value;
         if (codingLanguageSelect) settings.codingLanguage = codingLanguageSelect.value;
         if (activeSkillSelect) settings.activeSkill = activeSkillSelect.value;
+        if (audioSourceSelect) settings.audioSource = audioSourceSelect.value;
         if (storyBankInput) settings.storyBank = storyBankInput.value;
 
         window.api.send('save-settings', settings);
@@ -155,6 +165,19 @@ document.addEventListener('DOMContentLoaded', () => {
                 window.electronAPI.saveSettings({ codingLanguage: lang });
             } else {
                 // fallback
+                saveSettings();
+            }
+        });
+    }
+
+    // Audio source selection handler — route through electronAPI so main can
+    // switch the live capture path (mic sox <-> system loopback) immediately.
+    if (audioSourceSelect) {
+        audioSourceSelect.addEventListener('change', (e) => {
+            const source = e.target.value;
+            if (window.electronAPI && window.electronAPI.saveSettings) {
+                window.electronAPI.saveSettings({ audioSource: source });
+            } else {
                 saveSettings();
             }
         });
@@ -252,6 +275,97 @@ document.addEventListener('DOMContentLoaded', () => {
 
     // Initialize icon grid
     initializeIconGrid();
+
+    // ── Content-protection fix: replace native <select> popups with in-DOM dropdowns ──
+    // setContentProtection(true) (window.manager applyStealthMeasures) excludes the
+    // Settings *window's* NSWindow from screen capture, but a native <select> popup —
+    // especially with styled <option>s — is composited as a SEPARATE macOS surface
+    // (its own popup window) that the parent's protection does NOT cover. That surface
+    // is therefore visible to a remote viewer during a real Zoom/Meet screen share
+    // even though the rest of Settings is hidden. There's no API to protect Chromium's
+    // internal popup window, so we eliminate the separate surface entirely: render the
+    // dropdown as ordinary DOM inside the (protected) window content, and keep the
+    // native <select> as a hidden value store so all existing load/save/change logic
+    // is unchanged. (This also subsumes the earlier local "lingering popup" glitch.)
+    let customSelects = [];
+    const closeAll = () => customSelects.forEach((cs) => cs && cs.close());
+
+    const buildCustomSelect = (select) => {
+        const wrapper = document.createElement('div');
+        wrapper.className = 'custom-select';
+        select.parentNode.insertBefore(wrapper, select);
+        wrapper.appendChild(select); // native <select> kept in DOM but hidden via CSS
+
+        const trigger = document.createElement('div');
+        trigger.className = 'custom-select-trigger';
+        trigger.setAttribute('role', 'button');
+        trigger.setAttribute('tabindex', '0');
+        const label = document.createElement('span');
+        label.className = 'label';
+        const chev = document.createElement('span');
+        chev.className = 'chev';
+        chev.textContent = '▾'; // ▾
+        trigger.appendChild(label);
+        trigger.appendChild(chev);
+        wrapper.appendChild(trigger);
+
+        const list = document.createElement('div');
+        list.className = 'custom-select-options';
+        wrapper.appendChild(list);
+
+        const optionEls = Array.from(select.options).map((opt) => {
+            const el = document.createElement('div');
+            el.className = 'custom-option';
+            el.textContent = opt.textContent;
+            el.dataset.value = opt.value;
+            el.addEventListener('click', (e) => {
+                e.stopPropagation();
+                if (select.value !== opt.value) {
+                    select.value = opt.value;
+                    // Fire a real bubbling change so every existing handler (save,
+                    // update-skill, live audio switch, etc.) runs exactly as before.
+                    select.dispatchEvent(new Event('change', { bubbles: true }));
+                }
+                sync();
+                close();
+            });
+            list.appendChild(el);
+            return el;
+        });
+
+        const sync = () => {
+            const current = select.options[select.selectedIndex];
+            label.textContent = current ? current.textContent : '';
+            optionEls.forEach((el) => el.classList.toggle('selected', el.dataset.value === select.value));
+        };
+        const open = () => { closeAll(); wrapper.classList.add('open'); };
+        const close = () => wrapper.classList.remove('open');
+        const toggle = (e) => {
+            e.stopPropagation();
+            wrapper.classList.contains('open') ? close() : open();
+        };
+        trigger.addEventListener('click', toggle);
+        trigger.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggle(e); }
+        });
+
+        sync();
+        return { wrapper, sync, close };
+    };
+
+    customSelects = Array.from(document.querySelectorAll('select')).map(buildCustomSelect);
+    // Refresh trigger labels when values are set programmatically (loadSettingsIntoUI).
+    window.__refreshCustomSelects = () => customSelects.forEach((cs) => cs.sync());
+    // Click anywhere else closes any open dropdown (generic click-outside-to-close).
+    document.addEventListener('click', () => closeAll());
+    // Escape closes an open dropdown first; the existing handler still closes the
+    // window when none is open (capture phase runs before that bubble handler).
+    document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape' && customSelects.some((cs) => cs.wrapper.classList.contains('open'))) {
+            e.stopPropagation();
+            closeAll();
+        }
+    }, true);
 
     // Request settings on load
     setTimeout(() => {

@@ -255,6 +255,85 @@
             color: #ffffff;
             padding: 8px;
         }
+
+        /* Custom dropdown — renders inside the window's normal (content-protected)
+           surface instead of a native <select> popup, which composites as a
+           separate macOS surface that screen sharing can capture. The native
+           <select> stays in the DOM (hidden) as the value store. */
+        .custom-select {
+            position: relative;
+            width: 100%;
+            max-width: 300px;
+        }
+
+        .custom-select select {
+            display: none;
+        }
+
+        .custom-select-trigger {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            background: rgba(255, 255, 255, 0.1);
+            border: 1px solid rgba(255, 255, 255, 0.15);
+            border-radius: 6px;
+            padding: 8px 12px;
+            color: rgba(255, 255, 255, 0.95);
+            font-size: 13px;
+            cursor: pointer;
+            user-select: none;
+        }
+
+        .custom-select-trigger:hover,
+        .custom-select.open .custom-select-trigger {
+            border-color: rgba(255, 255, 255, 0.3);
+        }
+
+        .custom-select-trigger .chev {
+            margin-left: 8px;
+            opacity: 0.6;
+            transition: transform 0.15s ease;
+        }
+
+        .custom-select.open .custom-select-trigger .chev {
+            transform: rotate(180deg);
+        }
+
+        .custom-select-options {
+            display: none;
+            position: absolute;
+            top: calc(100% + 4px);
+            left: 0;
+            right: 0;
+            background: #1a1a1a;
+            border: 1px solid rgba(255, 255, 255, 0.15);
+            border-radius: 6px;
+            padding: 4px;
+            max-height: 220px;
+            overflow-y: auto;
+            z-index: 1000;
+            box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5);
+        }
+
+        .custom-select.open .custom-select-options {
+            display: block;
+        }
+
+        .custom-option {
+            padding: 8px 10px;
+            border-radius: 4px;
+            font-size: 13px;
+            color: rgba(255, 255, 255, 0.9);
+            cursor: pointer;
+        }
+
+        .custom-option:hover {
+            background: rgba(255, 255, 255, 0.12);
+        }
+
+        .custom-option.selected {
+            background: rgba(255, 255, 255, 0.18);
+        }
     </style>
 </head>
 <body>
@@ -305,6 +384,16 @@
                             <option value="dsa">Data Structures & Algorithms</option>
                             <option value="system-design">System Design</option>
                             <option value="behavioral">Behavioral</option>
+                        </select>
+                    </div>
+                    <div class="settings-item">
+                        <div>
+                            <div class="settings-item-label">Audio Source</div>
+                            <div class="settings-item-description">Microphone hears everyone; System audio captures only the interviewer (requires Screen Recording permission)</div>
+                        </div>
+                        <select class="input-field" id="audioSource">
+                            <option value="mic">Microphone</option>
+                            <option value="system">System audio (interviewer only)</option>
                         </select>
                     </div>
                 </div>
