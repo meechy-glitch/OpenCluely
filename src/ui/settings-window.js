@@ -12,6 +12,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const windowGapInput = document.getElementById('windowGap');
     const codingLanguageSelect = document.getElementById('codingLanguage');
     const activeSkillSelect = document.getElementById('activeSkill');
+    const storyBankInput = document.getElementById('storyBank');
     const iconGrid = document.getElementById('iconGrid');
 
     // Check if window.api exists
@@ -77,7 +78,10 @@ document.addEventListener('DOMContentLoaded', () => {
         }
         
         if (settings.activeSkill && activeSkillSelect) activeSkillSelect.value = settings.activeSkill;
-        
+
+        // Story bank loads verbatim (may legitimately be empty).
+        if (storyBankInput && typeof settings.storyBank === 'string') storyBankInput.value = settings.storyBank;
+
         // Handle icon selection
         const selectedIcon = settings.selectedIcon || settings.appIcon;
         if (selectedIcon && iconGrid) {
@@ -121,7 +125,8 @@ document.addEventListener('DOMContentLoaded', () => {
         if (windowGapInput) settings.windowGap = windowGapInput.value;
         if (codingLanguageSelect) settings.codingLanguage = codingLanguageSelect.value;
         if (activeSkillSelect) settings.activeSkill = activeSkillSelect.value;
-        
+        if (storyBankInput) settings.storyBank = storyBankInput.value;
+
         window.api.send('save-settings', settings);
     };
 
@@ -130,7 +135,8 @@ document.addEventListener('DOMContentLoaded', () => {
         azureKeyInput,
         azureRegionInput,
         geminiKeyInput,
-        windowGapInput
+        windowGapInput,
+        storyBankInput
     ];
 
     inputs.forEach(input => {

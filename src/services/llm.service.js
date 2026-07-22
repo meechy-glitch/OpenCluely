@@ -549,6 +549,13 @@ class LLMService {
       messages.push({ role: 'system', content: skillContext.skillPrompt });
     }
 
+    // Behavioral answers (typed/screenshot path) must be grounded in the
+    // candidate's real stories only — inject the verbatim bank right after the
+    // skill prompt, same as the spoken path does via getIntelligentTranscriptionPrompt.
+    if (promptLoader.normalizeSkillName(activeSkill) === 'behavioral') {
+      messages.push({ role: 'system', content: this._storyBankBlock() });
+    }
+
     const conversationContents = conversationHistory
       .filter(event => event.role !== 'system' && event.content && typeof event.content === 'string' && event.content.trim().length > 0)
       .map(event => ({
@@ -622,8 +629,38 @@ class LLMService {
     return messages;
   }
 
+  // Formats the candidate's story bank as a system-message block for the
+  // behavioral skill. The raw text is injected VERBATIM between explicit markers —
+  // never summarized, extracted, or rephrased — so the model can only ground its
+  // answer in real experiences. When empty, every question is a no-match by
+  // construction, which the block states so the model outputs the skeleton.
+  _storyBankBlock() {
+    const sessionManager = require('../managers/session.manager');
+    const raw = (sessionManager.getStoryBank() || '').trim();
+    if (!raw) {
+      return `## STORY BANK\n(empty — the candidate has provided no stories. Every question is therefore a no-match: output only the STAR skeleton with placeholders, and do not invent a story.)`;
+    }
+    return `## STORY BANK — the candidate's real experiences, pasted verbatim\n`
+      + `Everything between the markers is the candidate's own words. Draw ONLY from this. Do not summarize, alter, or add any detail not written here.\n`
+      + `<<<STORY_BANK\n${raw}\nSTORY_BANK>>>`;
+  }
+
   getIntelligentTranscriptionPrompt(activeSkill, programmingLanguage, documentContext = null) {
     const sessionManager = require('../managers/session.manager');
+
+    // Behavioral and system-design ship their own authoritative skill prompts
+    // (prompts/*.md) that define the full workflow + guardrails. For these skills
+    // the generic "whisper" length/format rules below do NOT apply — the .md drives
+    // the spoken answer. Behavioral additionally gets the verbatim story bank so it
+    // can only draw from the candidate's real experiences.
+    const normalizedSkill = promptLoader.normalizeSkillName(activeSkill);
+    if (normalizedSkill === 'behavioral' || normalizedSkill === 'system-design') {
+      const skillPrompt = promptLoader.getSkillPrompt(normalizedSkill) || '';
+      return normalizedSkill === 'behavioral'
+        ? `${skillPrompt}\n\n${this._storyBankBlock()}`
+        : skillPrompt;
+    }
+
     const mode = sessionManager.getResponseMode();
     let prompt = `You are whispering answers to an interviewee during a live interview. The transcription has both the interviewer and interviewee's voice — ONLY answer the interviewer's questions. Ignore anything the interviewee says.
 

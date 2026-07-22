@@ -18,9 +18,12 @@ class MainWindowUI {
         this.speechAvailable = false; // track availability
     this._popoverHideTimeout = null;
         
-        // Define available skills for navigation
+        // Skills available for ⌘↑/↓ navigation. Mirrors the prompt-loader
+        // allowlist (dsa, system-design, behavioral) and the settings dropdown.
         this.availableSkills = [
-            'dsa'
+            'dsa',
+            'system-design',
+            'behavioral'
         ];
         
         this.init();
@@ -278,17 +281,11 @@ class MainWindowUI {
             }
         });
 
-        // Skill indicator click handler toggles DSA skill
+        // Skill indicator click cycles forward through the available skills
+        // (dsa → system-design → behavioral → dsa), same path as ⌘↓.
         this.skillIndicator.addEventListener('click', () => {
             if (!this.isInteractive) return;
-            const newSkill = 'dsa';
-            if (window.electronAPI && window.electronAPI.updateActiveSkill) {
-                window.electronAPI.updateActiveSkill(newSkill).then(() => {
-                    this.handleSkillActivated(newSkill);
-                });
-            } else {
-                this.handleSkillActivated(newSkill);
-            }
+            this.navigateSkill(1);
         });
 
         // Check for required elements (settingsIndicator is optional)

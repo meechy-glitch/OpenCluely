@@ -41,6 +41,9 @@ class ApplicationController {
   // Default to Auto-Detect so language is inferred naturally
   this.codingLanguage = "auto";
     this.speechAvailable = false;
+    // The candidate's own behavioral stories, pasted verbatim in settings and
+    // stored/injected as-is (no summarization). Persisted like codingLanguage.
+    this.storyBank = "";
 
     // Window configurations for reference
     this.windowConfigs = {
@@ -765,9 +768,11 @@ class ApplicationController {
   }
 
   navigateSkill(direction) {
-    const availableSkills = [
-      "dsa",
-    ];
+    // Single source of truth: the prompt loader's allowlist (dsa, system-design,
+    // behavioral). Keeps the cycle shortcut in sync with the settings dropdown.
+    const { promptLoader } = require('./prompt-loader');
+    const availableSkills = promptLoader.getAvailableSkills();
+    if (availableSkills.length === 0) return;
 
     const currentIndex = availableSkills.indexOf(this.activeSkill);
     if (currentIndex === -1) {
@@ -1147,6 +1152,7 @@ class ApplicationController {
     return {
       codingLanguage: this.codingLanguage || "cpp", // Default to C++
       activeSkill: this.activeSkill || "dsa",
+      storyBank: this.storyBank || "",
       appIcon: this.appIcon || "terminal",
       selectedIcon: this.appIcon || "terminal",
       // pass through env-derived settings for UI convenience (masked)
@@ -1171,6 +1177,12 @@ class ApplicationController {
         windowManager.broadcastToAllWindows("skill-updated", {
           skill: settings.activeSkill,
         });
+      }
+      // Story bank: store and inject verbatim. Use `!== undefined` (not truthy)
+      // so the user can clear it to empty. No transformation of the raw text.
+      if (settings.storyBank !== undefined) {
+        this.storyBank = settings.storyBank;
+        sessionManager.setStoryBank(this.storyBank);
       }
       if (settings.appIcon) {
         this.appIcon = settings.appIcon;
@@ -1225,6 +1237,10 @@ class ApplicationController {
       const saved = JSON.parse(fs.readFileSync(file, "utf8"));
       if (saved.codingLanguage) this.codingLanguage = saved.codingLanguage;
       if (saved.activeSkill) this.activeSkill = saved.activeSkill;
+      if (typeof saved.storyBank === 'string') {
+        this.storyBank = saved.storyBank;
+        sessionManager.setStoryBank(this.storyBank);
+      }
       if (saved.appIcon || saved.selectedIcon) this.appIcon = saved.appIcon || saved.selectedIcon;
       logger.info("Loaded persisted settings", { file, ...saved });
     } catch (error) {

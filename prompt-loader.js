@@ -4,6 +4,11 @@ const crypto = require('crypto');
 const logger = require('./src/core/logger').createServiceLogger('PromptLoader');
 
 class PromptLoader {
+  // Skills shipped with the app, in display order. Extending this is the single
+  // switch that surfaces a new prompts/<name>.md across loadPrompts(),
+  // getAvailableSkills(), the session-memory seeding, and the skill-switcher UI.
+  static ALLOWED_SKILLS = ['dsa', 'system-design', 'behavioral'];
+
   constructor() {
     this.prompts = new Map();
     this.promptsLoaded = false;
@@ -34,7 +39,9 @@ class PromptLoader {
       for (const file of files) {
         if (!file.endsWith('.md')) continue;
         const skillName = path.basename(file, '.md');
-        if (skillName !== 'dsa') continue; // only keep DSA
+        // Allowlist of shipped skills. Any other .md in prompts/ is ignored so a
+        // stray/experimental file can't silently become a selectable skill.
+        if (!PromptLoader.ALLOWED_SKILLS.includes(skillName)) continue;
 
         const filePath = path.join(promptsDir, file);
         const mtimeMs = fs.statSync(filePath).mtimeMs;
@@ -286,7 +293,9 @@ STRICT REQUIREMENTS:
     if (!this.promptsLoaded) {
       this.loadPrompts();
     }
-    return ['dsa'];
+    // Only surface skills whose prompt file actually loaded, preserving the
+    // allowlist order. Guards against advertising a skill whose .md is missing.
+    return PromptLoader.ALLOWED_SKILLS.filter(skill => this.prompts.has(skill));
   }
 
   /**

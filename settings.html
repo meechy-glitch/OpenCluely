@@ -303,7 +303,27 @@
                         </div>
                         <select class="input-field" id="activeSkill">
                             <option value="dsa">Data Structures & Algorithms</option>
+                            <option value="system-design">System Design</option>
+                            <option value="behavioral">Behavioral</option>
                         </select>
+                    </div>
+                </div>
+            </div>
+
+            <div class="settings-section">
+                <div class="settings-section-title">
+                    <i class="fas fa-book"></i>
+                    Story Bank
+                </div>
+                <div class="settings-section-content">
+                    <div class="settings-item" style="display:block;">
+                        <div style="margin-bottom:8px;">
+                            <div class="settings-item-label">Your Behavioral Stories</div>
+                            <div class="settings-item-description">Paste your own real STAR stories here, one per block. Used verbatim for Behavioral answers — never summarized, rephrased, or invented. If a question has no matching story, you'll get a blank STAR skeleton instead of a made-up one.</div>
+                        </div>
+                        <textarea id="storyBank" class="input-field"
+                            placeholder="Paste your real stories here (plain text). e.g.&#10;&#10;Title: Handling a production outage&#10;Situation: ...&#10;Task: ...&#10;Action: ...&#10;Result: ..."
+                            style="width:100%; min-height:180px; resize:vertical; font-family:inherit; line-height:1.4; box-sizing:border-box;"></textarea>
                     </div>
                 </div>
             </div>

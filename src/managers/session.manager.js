@@ -505,6 +505,19 @@ class SessionManager {
   getDocumentContext() {
     return this.documentContext || null;
   }
+
+  // Story bank: the candidate's own real behavioral stories, pasted verbatim in
+  // settings. Stored EXACTLY as written — no summarization, extraction, or
+  // rephrasing — and injected raw into the behavioral prompt so the model can
+  // only draw from real experiences (see llm.service _storyBankBlock).
+  setStoryBank(text) {
+    this.storyBank = typeof text === 'string' ? text : '';
+    logger.info('Story bank set', { length: this.storyBank.length });
+  }
+
+  getStoryBank() {
+    return this.storyBank || '';
+  }
 }
 
 module.exports = new SessionManager();
