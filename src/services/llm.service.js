@@ -209,11 +209,21 @@ class LLMService {
     const meta = {};
     let transcript;
     try {
-      // isVision=true → vision model pool (llama-4-scout). Own pinned budget via
+      // isVision=true → vision model pool (qwen/qwen3.6-27b). Own pinned budget via
       // the maxTokens override, NOT the mode-based vision budget.
+      //
+      // qwen3.6-27b is a REASONING model (unlike the old scout). Left to default it
+      // emits inline <think> chain-of-thought into the content, which both pollutes
+      // the transcript and can consume the whole token budget before any clean text
+      // appears (finish_reason "length"). Stage 1 is pure OCR — no reasoning wanted —
+      // so we disable it with reasoning_effort:'none'. Empirically (reasoning-probe):
+      // this yields clean problem text + verbatim template in ~96 tokens, finish
+      // "stop", with no <think>. Scoped to this call only so gpt-oss's useful
+      // reasoning in Stage 2 is untouched.
       transcript = await this.executeRequest(messages, true, {
         meta,
-        maxTokens: this.TRANSCRIPTION_MAX_TOKENS
+        maxTokens: this.TRANSCRIPTION_MAX_TOKENS,
+        extraParams: { reasoning_effort: 'none' }
       });
     } catch (error) {
       this.errorCount++;
@@ -736,7 +746,10 @@ ABSOLUTE RULES:`;
       messages,
       model: modelPool[0],
       ...this.getGenerationConfig(),
-      max_tokens: maxTokens
+      max_tokens: maxTokens,
+      // Per-call passthrough params (e.g. reasoning controls). Scoped to the
+      // specific caller so model-specific flags don't leak onto other pools/models.
+      ...(options && options.extraParams ? options.extraParams : {})
     };
 
     let lastError = null;

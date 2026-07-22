@@ -41,13 +41,15 @@ class ConfigManager {
       llm: {
         groq: {
           model: 'llama-3.1-8b-instant',
-          visionModel: 'meta-llama/llama-4-scout-17b-16e-instruct',
+          // Groq removed meta-llama/llama-4-scout-17b-16e-instruct (now 404s). Its
+          // replacement is qwen/qwen3.6-27b, confirmed via the live Groq /models
+          // endpoint on this account: active:true, input_modalities:["text","image"]
+          // (multimodal), context 131072, max_output 16384. Owned by Alibaba Cloud.
+          visionModel: 'qwen/qwen3.6-27b',
           // Model rotation pools (each has independent rate limits on Groq).
-          // Vision ids must use the fully-qualified `meta-llama/...` form; the
-          // bare id is not a valid Groq model (AUDIT H2).
           models: {
             text: ['openai/gpt-oss-120b', 'llama-3.1-8b-instant', 'llama-3.3-70b-versatile'],
-            vision: ['meta-llama/llama-4-scout-17b-16e-instruct']
+            vision: ['qwen/qwen3.6-27b']
           },
           maxRetries: 5,
           timeout: 60000,
