@@ -64,7 +64,15 @@ class ConfigManager {
 
       speech: {
         // Transcription runs in speech-worker.js via Groq Whisper. No Azure config.
-        language: 'en-US'
+        language: 'en-US',
+        // EFFECTIVE audio source currently producing transcription audio:
+        //   'mic'    — sox captures the microphone (mixed interviewer+interviewee voices)
+        //   'system' — getDisplayMedia loopback captures system output (interviewer only)
+        // This is the *effective* mode (what llm.service keys the prompt off), not the
+        // user's saved preference; it only becomes 'system' once loopback capture is
+        // confirmed live, and reverts to 'mic' on any fallback. Default 'mic' keeps the
+        // legacy behavior and the mixed-voice prompt hedge unless system mode succeeds.
+        audioSource: 'mic'
       },
 
       session: {

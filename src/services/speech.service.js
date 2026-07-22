@@ -255,6 +255,34 @@ class SpeechService extends EventEmitter {
     this._sendToWorker({ type: 'stop' });
   }
 
+  // ── System-audio mode (loopback capture happens in the renderer) ──────
+  // These forward to the worker so system mode reuses the exact same Groq
+  // upload/rotation/error path as mic mode (worker.transcribeWav). The worker
+  // does NOT run sox in this mode.
+
+  startSystemSession() {
+    if (!this.available) {
+      this.emit('error', 'Speech service not initialized');
+      return;
+    }
+    this._sendToWorker({ type: 'system-start' });
+  }
+
+  stopSystemSession() {
+    this._wantRecording = false;
+    this._sendToWorker({ type: 'system-stop' });
+  }
+
+  // Route one finalized-utterance WAV (written to disk by main) through the
+  // worker's shared transcribeWav. The worker unlinks the file when done.
+  transcribeSystemWav(wavPath) {
+    if (!this.available) {
+      this.emit('error', 'Speech service not initialized');
+      return;
+    }
+    this._sendToWorker({ type: 'transcribe-file', wavPath });
+  }
+
   getStatus() {
     // Return the last known status synchronously (for backward compat)
     return {

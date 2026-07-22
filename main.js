@@ -1,6 +1,6 @@
 require("dotenv").config();
 
-const { app, BrowserWindow, globalShortcut, session, ipcMain, dialog } = require("electron");
+const { app, BrowserWindow, globalShortcut, session, ipcMain, dialog, desktopCapturer } = require("electron");
 const fs = require('fs');
 
 // Polyfills for pdf-parse in Electron's Main process
@@ -41,6 +41,11 @@ class ApplicationController {
   // Default to Auto-Detect so language is inferred naturally
   this.codingLanguage = "auto";
     this.speechAvailable = false;
+    // Persisted audio-source preference: 'mic' (default, sox captures the mic and
+    // hears everyone) or 'system' (getDisplayMedia loopback captures only the
+    // interviewer). The *effective* mode lives in config.speech.audioSource and
+    // only becomes 'system' once loopback capture is confirmed live.
+    this.audioSource = "mic";
     // The candidate's own behavioral stories, pasted verbatim in settings and
     // stored/injected as-is (no summarization). Persisted like codingLanguage.
     this.storyBank = "";
@@ -109,8 +114,12 @@ class ApplicationController {
       await windowManager.initializeWindows();
       this.setupGlobalShortcuts();
       
-      // Auto-start speech recognition and show chat window
-      speechService.startRecording();
+      // Auto-start transcription in the persisted mode and show chat window.
+      // 'mic' -> sox loop (unchanged legacy path). 'system' -> renderer loopback
+      // capture; the main-window renderer self-starts from its own getSettings()
+      // check, and setAudioSourceMode marks the worker session + sends a start
+      // signal (deduped by the renderer's `capturing` guard).
+      this.setAudioSourceMode(this.audioSource, { initial: true });
       if (typeof windowManager.showChatWindow === 'function') {
         windowManager.showChatWindow();
       }
@@ -139,7 +148,16 @@ class ApplicationController {
     // and only the ones we actually use. Camera is never used, so it's omitted
     // (AUDIT H6). This blocks any injected/remote content from grabbing mic or
     // screen even if a renderer were compromised.
-    const allowedPermissions = ["microphone", "display-capture"];
+    // getDisplayMedia (system-audio loopback) and any getUserMedia flow through
+    // these gates. Electron reports the capture permission as 'media' here (NOT
+    // 'microphone'/'camera'), and setPermissionCheckHandler runs SYNCHRONOUSLY —
+    // before setDisplayMediaRequestHandler. So if 'media' isn't allowed, the check
+    // returns false and getDisplayMedia rejects (NotAllowedError) before the
+    // display-media handler can fire (handlerInvokedDuringCall:false). The standalone
+    // PoC "worked" precisely because it registered NO permission handlers (Electron
+    // then defaults to allow). 'media' is added here; still gated to our own file://
+    // windows so injected/remote content can't grab capture (AUDIT H6 intent kept).
+    const allowedPermissions = ["media", "display-capture", "microphone"];
     const isLocal = (webContents) => {
       try {
         const url = (webContents && webContents.getURL && webContents.getURL()) || "";
@@ -150,19 +168,75 @@ class ApplicationController {
     };
 
     session.defaultSession.setPermissionRequestHandler(
-      (webContents, permission, callback) => {
+      (webContents, permission, callback, details) => {
         const granted = isLocal(webContents) && allowedPermissions.includes(permission);
-        logger.debug("Permission request", { permission, granted });
+        // warn-level so it persists to the log file for this diagnosis.
+        logger.warn("Permission REQUEST", {
+          permission, granted, local: isLocal(webContents),
+          mediaTypes: details && details.mediaTypes,
+        });
         callback(granted);
       }
     );
 
-    // Keep synchronous permission checks consistent with the request handler.
+    // Synchronous check — runs before the request handler AND before the display
+    // media handler; a false here rejects getDisplayMedia before it can fire.
     session.defaultSession.setPermissionCheckHandler(
-      (webContents, permission) => {
-        return isLocal(webContents) && allowedPermissions.includes(permission);
+      (webContents, permission, requestingOrigin, details) => {
+        const ok = isLocal(webContents) && allowedPermissions.includes(permission);
+        logger.warn("Permission CHECK", {
+          permission, ok, requestingOrigin,
+          mediaType: details && details.mediaType,
+        });
+        return ok;
       }
     );
+
+    // System-audio mode: when a renderer calls getDisplayMedia we auto-supply a
+    // screen source + loopback audio (no picker) so we capture the OS audio OUTPUT
+    // — the interviewer's voice — instead of the mic. Guarded because
+    // setDisplayMediaRequestHandler only exists on newer Electron; if it's absent
+    // getDisplayMedia rejects, the renderer reports failure, and we fall back to mic.
+    // Diagnostics the renderer can read to confirm the handler is registered and
+    // whether it actually fired for a given getDisplayMedia call.
+    this._displayMediaDiag = { registered: false, invokeCount: 0, lastInvokedAt: null, lastResult: null, lastSourceCount: null };
+
+    if (typeof session.defaultSession.setDisplayMediaRequestHandler === "function") {
+      this._displayMediaDiag.registered = true;
+      logger.warn("setDisplayMediaRequestHandler REGISTERED for system-audio loopback");
+      session.defaultSession.setDisplayMediaRequestHandler(async (request, callback) => {
+        this._displayMediaDiag.invokeCount++;
+        this._displayMediaDiag.lastInvokedAt = Date.now();
+        logger.warn("setDisplayMediaRequestHandler INVOKED", {
+          invokeCount: this._displayMediaDiag.invokeCount,
+        });
+        try {
+          const sources = await desktopCapturer.getSources({ types: ["screen"] });
+          this._displayMediaDiag.lastSourceCount = sources ? sources.length : 0;
+          logger.warn("desktopCapturer.getSources returned", {
+            count: sources ? sources.length : 0,
+            ids: (sources || []).map((s) => s.id),
+            names: (sources || []).map((s) => s.name),
+          });
+          if (!sources || sources.length === 0) {
+            this._displayMediaDiag.lastResult = "no-screen-sources";
+            logger.warn("No screen source available for loopback capture — callback({})");
+            callback({}); // renderer's getDisplayMedia rejects -> mic fallback
+            return;
+          }
+          this._displayMediaDiag.lastResult = "granted-loopback";
+          logger.warn("Granting loopback audio", { videoSource: sources[0].name });
+          callback({ video: sources[0], audio: "loopback" });
+        } catch (e) {
+          this._displayMediaDiag.lastResult = "error:" + (e && e.message);
+          logger.error("setDisplayMediaRequestHandler threw", { name: e && e.name, message: e && e.message, stack: e && e.stack });
+          callback({});
+        }
+      });
+    } else {
+      this._displayMediaDiag.lastResult = "handler-api-unavailable";
+      logger.warn("setDisplayMediaRequestHandler unavailable — system-audio mode will fall back to mic");
+    }
   }
 
   setupGlobalShortcuts() {
@@ -350,6 +424,69 @@ class ApplicationController {
 
     ipcMain.on("stop-speech-recognition", () => {
       speechService.stopRecording();
+    });
+
+    // Diagnostics: renderer reads handler registration/invocation state around its
+    // getDisplayMedia call to prove whether the request path reached the OS.
+    ipcMain.handle("get-system-audio-diagnostics", () => {
+      return this._displayMediaDiag || { registered: false, invokeCount: 0, lastResult: "diag-uninitialized" };
+    });
+
+    // Diagnostics: pipe renderer capture logs into the main winston log so they're
+    // readable from the app log file/console without opening renderer DevTools.
+    ipcMain.on("system-audio-log", (event, entry) => {
+      const level = (entry && entry.level) || "info";
+      const fn = typeof logger[level] === "function" ? logger[level] : logger.info;
+      fn.call(logger, `[system-audio-capture] ${entry && entry.msg}`, (entry && entry.data) || {});
+    });
+
+    // ── System-audio (loopback) capture bridge ────────────────────────────
+    // The main-window renderer VADs system audio and sends one WAV per utterance.
+    // We write it to a unique temp file (same collision-safe pattern as the sox
+    // worker) and route it through the SAME worker.transcribeWav via the service.
+    ipcMain.handle("system-audio-utterance", (event, wav) => {
+      try {
+        const buf = Buffer.from(wav); // ArrayBuffer/TypedArray -> Buffer
+        if (buf.length <= 2000) {
+          logger.debug("Ignoring undersized system-audio utterance", { bytes: buf.length });
+          return { ok: false };
+        }
+        const path = require("path");
+        let tempDir;
+        try { tempDir = app.getPath("temp"); } catch (_) { tempDir = require("os").tmpdir(); }
+        const wavPath = path.join(tempDir, `opencluely_sys_${process.pid}_${Date.now()}.wav`);
+        fs.writeFileSync(wavPath, buf);
+        speechService.transcribeSystemWav(wavPath); // worker unlinks when done
+        return { ok: true };
+      } catch (e) {
+        logger.error("Failed to handle system-audio utterance", { error: e.message });
+        return { ok: false, error: e.message };
+      }
+    });
+
+    // Renderer confirms loopback capture is live -> flip the EFFECTIVE mode so the
+    // LLM prompt drops the mixed-voice hedge (audio is now interviewer-only).
+    ipcMain.on("system-capture-started", () => {
+      config.set("speech.audioSource", "system");
+      logger.info("System-audio capture confirmed live");
+      windowManager.broadcastToAllWindows("speech-status", {
+        status: "System audio active (interviewer only)",
+        available: true,
+      });
+    });
+
+    // Renderer couldn't start loopback (permission denied / unavailable). Never
+    // leave the app producing no audio: fall back to the mic path immediately and
+    // surface a clear message. Effective mode stays 'mic' so the hedge is kept.
+    ipcMain.on("system-capture-failed", (event, reason) => {
+      logger.warn("System-audio capture failed — falling back to microphone", { reason });
+      config.set("speech.audioSource", "mic");
+      try { speechService.stopSystemSession(); } catch (_) {}
+      try { speechService.startRecording(); } catch (_) {}
+      windowManager.broadcastToAllWindows("speech-status", {
+        status: "System audio unavailable — using microphone",
+        available: speechService.isAvailable ? speechService.isAvailable() : false,
+      });
     });
 
     ipcMain.on("chat-window-ready", () => {
@@ -710,6 +847,46 @@ class ApplicationController {
       }
     } catch (outerError) {
       logger.error("Critical error in toggleSpeechRecognition", { error: outerError.message, stack: outerError.stack });
+    }
+  }
+
+  // Switch the live transcription source between the mic (sox) and system-audio
+  // (renderer loopback) paths. Only ONE path runs at a time. The effective mode
+  // (config.speech.audioSource, which the LLM prompt keys off) stays 'mic' until
+  // loopback capture confirms it's actually live (onSystemCaptureStarted), so the
+  // mixed-voice hedge is only dropped when system audio is genuinely flowing.
+  setAudioSourceMode(source, { initial = false } = {}) {
+    const target = source === "system" ? "system" : "mic";
+    logger.info("Setting audio source mode", { target, initial });
+
+    if (target === "system") {
+      // Stop the mic loop (no-op if it wasn't running), then hand off to the
+      // renderer's loopback capture. Effective mode stays 'mic' until confirmed.
+      try { speechService.stopRecording(); } catch (_) {}
+      config.set("speech.audioSource", "mic");
+      speechService.startSystemSession();
+      this._sendToMainWindow("start-system-capture");
+    } else {
+      // Back to mic: stop system capture in the renderer + worker session, then
+      // resume the sox loop exactly as the legacy path does.
+      this._sendToMainWindow("stop-system-capture");
+      try { speechService.stopSystemSession(); } catch (_) {}
+      config.set("speech.audioSource", "mic");
+      speechService.startRecording();
+    }
+  }
+
+  // Send an event to the always-alive main window renderer (host of the loopback
+  // capture module). No-op if it isn't ready yet — the renderer also self-starts
+  // from its own getSettings() check, so the initial launch can't miss the signal.
+  _sendToMainWindow(channel, payload) {
+    try {
+      const win = windowManager.windows && windowManager.windows.get("main");
+      if (win && !win.isDestroyed()) {
+        win.webContents.send(channel, payload);
+      }
+    } catch (e) {
+      logger.warn("Failed to message main window", { channel, error: e.message });
     }
   }
 
@@ -1152,6 +1329,7 @@ class ApplicationController {
     return {
       codingLanguage: this.codingLanguage || "cpp", // Default to C++
       activeSkill: this.activeSkill || "dsa",
+      audioSource: this.audioSource || "mic",
       storyBank: this.storyBank || "",
       appIcon: this.appIcon || "terminal",
       selectedIcon: this.appIcon || "terminal",
@@ -1183,6 +1361,13 @@ class ApplicationController {
       if (settings.storyBank !== undefined) {
         this.storyBank = settings.storyBank;
         sessionManager.setStoryBank(this.storyBank);
+      }
+      // Live-switch the capture path when the audio source actually changes.
+      if (settings.audioSource && settings.audioSource !== this.audioSource) {
+        this.audioSource = settings.audioSource;
+        if (this.isReady) {
+          this.setAudioSourceMode(this.audioSource);
+        }
       }
       if (settings.appIcon) {
         this.appIcon = settings.appIcon;
@@ -1237,6 +1422,7 @@ class ApplicationController {
       const saved = JSON.parse(fs.readFileSync(file, "utf8"));
       if (saved.codingLanguage) this.codingLanguage = saved.codingLanguage;
       if (saved.activeSkill) this.activeSkill = saved.activeSkill;
+      if (saved.audioSource) this.audioSource = saved.audioSource;
       if (typeof saved.storyBank === 'string') {
         this.storyBank = saved.storyBank;
         sessionManager.setStoryBank(this.storyBank);

@@ -10,6 +10,19 @@ contextBridge.exposeInMainWorld('electronAPI', {
   startSpeechRecognition: () => ipcRenderer.invoke('start-speech-recognition'),
   stopSpeechRecognition: () => ipcRenderer.invoke('stop-speech-recognition'),
   getSpeechAvailability: () => ipcRenderer.invoke('get-speech-availability'),
+
+  // System-audio (loopback) capture — renderer VAD ships each utterance WAV to main
+  sendSystemAudioUtterance: (wavArrayBuffer) => ipcRenderer.invoke('system-audio-utterance', wavArrayBuffer),
+  systemCaptureStarted: () => ipcRenderer.send('system-capture-started'),
+  systemCaptureFailed: (reason) => ipcRenderer.send('system-capture-failed', reason),
+  onStartSystemCapture: (callback) => ipcRenderer.on('start-system-capture', () => callback()),
+  onStopSystemCapture: (callback) => ipcRenderer.on('stop-system-capture', () => callback()),
+  // Diagnostics: forward renderer capture logs into the main winston log (file +
+  // console) so they're readable without opening renderer DevTools, and let the
+  // renderer read whether the main-process display-media handler is registered
+  // and how many times it has been invoked (to confirm it fired for a given call).
+  systemAudioLog: (entry) => ipcRenderer.send('system-audio-log', entry),
+  getSystemAudioDiagnostics: () => ipcRenderer.invoke('get-system-audio-diagnostics'),
   
   // Document context
   uploadDocument: () => ipcRenderer.invoke('upload-document'),

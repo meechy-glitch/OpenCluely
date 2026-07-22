@@ -662,7 +662,16 @@ class LLMService {
     }
 
     const mode = sessionManager.getResponseMode();
-    let prompt = `You are whispering answers to an interviewee during a live interview. The transcription has both the interviewer and interviewee's voice — ONLY answer the interviewer's questions. Ignore anything the interviewee says.
+
+    // In system-audio mode the captured audio IS the interviewer by construction
+    // (getDisplayMedia loopback records only system output), so the mixed-voice
+    // hedge is unnecessary. In mic mode the transcription still carries both
+    // voices, so we keep the hedge that tells the model to ignore the interviewee.
+    const audioSource = config.get('speech.audioSource') || 'mic';
+    const preamble = audioSource === 'system'
+      ? `You are whispering answers to an interviewee during a live interview. The transcription is the interviewer's voice only — answer the interviewer's question directly.`
+      : `You are whispering answers to an interviewee during a live interview. The transcription has both the interviewer and interviewee's voice — ONLY answer the interviewer's questions. Ignore anything the interviewee says.`;
+    let prompt = `${preamble}
 
 ABSOLUTE RULES:`;
 

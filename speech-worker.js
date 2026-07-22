@@ -207,6 +207,46 @@ function stopRecording() {
   process.send({ type: 'session-stopped', sessionId: 'groq-' + Date.now() });
 }
 
+// ── System-audio mode ─────────────────────────────────────────────────────
+// In system mode the renderer captures loopback audio + runs VAD and hands us
+// a finished WAV per utterance, so sox never runs here. These handlers only mark
+// the session (for the UI indicator + duration logging) and route each WAV
+// through the SAME transcribeWav() the sox path uses — no duplicated upload logic.
+function startSystemSession() {
+  if (!available) {
+    process.send({ type: 'error', error: 'Groq API not initialized' });
+    return;
+  }
+  // Deliberately do NOT set isRecording (that gates the sox loop). We only need a
+  // session start time for duration logs and a UI "recording" signal.
+  sessionStartTime = Date.now();
+  consecutiveSttErrors = 0;
+  process.send({ type: 'recording-started' });
+  process.send({ type: 'session-started', sessionId: 'groq-sys-' + Date.now() });
+  log('info', 'System-audio session started (loopback capture in renderer)');
+}
+
+function stopSystemSession() {
+  const dur = sessionStartTime ? Date.now() - sessionStartTime : 0;
+  log('info', 'Stopping system-audio session', { sessionDuration: `${dur}ms` });
+  process.send({ type: 'recording-stopped' });
+  process.send({ type: 'session-stopped', sessionId: 'groq-sys-' + Date.now() });
+}
+
+function transcribeSystemFile(wavPath) {
+  if (!available) {
+    process.send({ type: 'error', error: 'Groq API not initialized' });
+    return;
+  }
+  if (!wavPath) return;
+  // Guard: if a WAV arrives before an explicit session start, still stamp a start
+  // time so transcribeWav's duration log is sane.
+  if (!sessionStartTime) sessionStartTime = Date.now();
+  // Fire-and-forget: transcribeWav emits interim/transcription/error itself and
+  // always unlinks the file in its finally block.
+  transcribeWav(wavPath);
+}
+
 function getStatus() {
   return {
     isRecording,
@@ -231,6 +271,9 @@ process.on('message', (msg) => {
       case 'init': initialize(msg.config); break;
       case 'start': startRecording(); break;
       case 'stop': stopRecording(); break;
+      case 'system-start': startSystemSession(); break;
+      case 'system-stop': stopSystemSession(); break;
+      case 'transcribe-file': transcribeSystemFile(msg.wavPath); break;
       case 'test': testConnection(); break;
       case 'status': process.send({ type: 'status', status: getStatus() }); break;
       case 'shutdown':
