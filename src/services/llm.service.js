@@ -408,7 +408,7 @@ class LLMService {
     }
   }
 
-  async processTranscriptionWithIntelligentResponse(text, activeSkill, sessionMemory = [], programmingLanguage = null) {
+  async processTranscriptionWithIntelligentResponse(text, activeSkill, sessionMemory = [], programmingLanguage = null, inputSource = 'speech') {
     if (!this.isInitialized) {
       throw new Error('LLM service not initialized. Check Groq API key configuration.');
     }
@@ -423,7 +423,7 @@ class LLMService {
         requestId: this.requestCount
       });
 
-      const messages = this.buildIntelligentTranscriptionRequest(text, activeSkill, sessionMemory, programmingLanguage);
+      const messages = this.buildIntelligentTranscriptionRequest(text, activeSkill, sessionMemory, programmingLanguage, inputSource);
       const responseText = await this.executeRequest(messages);
 
       const finalResponse = programmingLanguage
@@ -574,7 +574,7 @@ class LLMService {
     return messages;
   }
 
-  buildIntelligentTranscriptionRequest(text, activeSkill, sessionMemory, programmingLanguage) {
+  buildIntelligentTranscriptionRequest(text, activeSkill, sessionMemory, programmingLanguage, inputSource = 'speech') {
     const cleanText = text && typeof text === 'string' ? text.trim() : '';
     if (!cleanText) {
       throw new Error('Empty or invalid transcription text provided');
@@ -585,12 +585,12 @@ class LLMService {
     if (sessionManager && typeof sessionManager.getConversationHistory === 'function') {
       const conversationHistory = sessionManager.getConversationHistory(4);
       const skillContext = sessionManager.getSkillContext(activeSkill, programmingLanguage);
-      return this.buildIntelligentTranscriptionRequestWithHistory(cleanText, activeSkill, conversationHistory, skillContext, programmingLanguage);
+      return this.buildIntelligentTranscriptionRequestWithHistory(cleanText, activeSkill, conversationHistory, skillContext, programmingLanguage, inputSource);
     }
 
     const messages = [];
     const documentContext = sessionManager ? sessionManager.getDocumentContext() : null;
-    const intelligentPrompt = this.getIntelligentTranscriptionPrompt(activeSkill, programmingLanguage, documentContext);
+    const intelligentPrompt = this.getIntelligentTranscriptionPrompt(activeSkill, programmingLanguage, documentContext, inputSource);
 
     if (intelligentPrompt) {
       messages.push({ role: 'system', content: intelligentPrompt });
@@ -600,14 +600,19 @@ class LLMService {
     return messages;
   }
 
-  buildIntelligentTranscriptionRequestWithHistory(text, activeSkill, conversationHistory, skillContext, programmingLanguage) {
+  buildIntelligentTranscriptionRequestWithHistory(text, activeSkill, conversationHistory, skillContext, programmingLanguage, inputSource = 'speech') {
     const messages = [];
     const sessionManager = require('../managers/session.manager');
     const documentContext = sessionManager.getDocumentContext();
-    const intelligentPrompt = this.getIntelligentTranscriptionPrompt(activeSkill, programmingLanguage, documentContext);
+    const intelligentPrompt = this.getIntelligentTranscriptionPrompt(activeSkill, programmingLanguage, documentContext, inputSource);
 
     if (intelligentPrompt) {
       messages.push({ role: 'system', content: intelligentPrompt });
+    }
+
+    const cleanText = text && typeof text === 'string' ? text.trim() : '';
+    if (!cleanText) {
+      throw new Error('Empty or invalid transcription text provided');
     }
 
     const conversationContents = conversationHistory
@@ -618,13 +623,19 @@ class LLMService {
         content: event.content.trim()
       }));
 
-    messages.push(...conversationContents);
-
-    const cleanText = text && typeof text === 'string' ? text.trim() : '';
-    if (!cleanText) {
-      throw new Error('Empty or invalid transcription text provided');
+    // The current message is recorded in session history (addUserInput) BEFORE
+    // this builder runs, so it comes back as the last history turn — and we also
+    // append it fresh below. Drop that trailing duplicate so the user's message
+    // is sent exactly once. No-op for the audio path, whose accumulated fullText
+    // never equals the last individual transcription event.
+    if (conversationContents.length > 0) {
+      const last = conversationContents[conversationContents.length - 1];
+      if (last.role === 'user' && last.content === cleanText) {
+        conversationContents.pop();
+      }
     }
 
+    messages.push(...conversationContents);
     messages.push({ role: 'user', content: cleanText });
     return messages;
   }
@@ -645,7 +656,7 @@ class LLMService {
       + `<<<STORY_BANK\n${raw}\nSTORY_BANK>>>`;
   }
 
-  getIntelligentTranscriptionPrompt(activeSkill, programmingLanguage, documentContext = null) {
+  getIntelligentTranscriptionPrompt(activeSkill, programmingLanguage, documentContext = null, inputSource = 'speech') {
     const sessionManager = require('../managers/session.manager');
 
     // Behavioral and system-design ship their own authoritative skill prompts
@@ -671,24 +682,24 @@ class LLMService {
     const preamble = audioSource === 'system'
       ? `You are whispering answers to an interviewee during a live interview. The transcription is the interviewer's voice only — answer the interviewer's question directly.`
       : `You are whispering answers to an interviewee during a live interview. The transcription has both the interviewer and interviewee's voice — ONLY answer the interviewer's questions. Ignore anything the interviewee says.`;
-    let prompt = `${preamble}
+    let conversational = `${preamble}
 
 ABSOLUTE RULES:`;
 
     if (mode === 'simple') {
-      prompt += `
+      conversational += `
 - Answer in 1-2 sentences only. Be extremely concise.
 - NEVER use bullet points, numbered lists, headers, bold, markdown, or any formatting. Only plain flowing sentences.
 - NEVER include code.
 - Sound like a confident person speaking casually.`;
     } else if (mode === 'medium') {
-      prompt += `
+      conversational += `
 - Your answer must be 1-2 short paragraphs.
 - NEVER use bullet points, numbered lists, headers, bold, markdown, or any formatting. Only plain flowing sentences.
 - NEVER include code.
 - Sound like a confident person speaking casually.`;
     } else {
-      prompt += `
+      conversational += `
 - Your answer must be 2-3 SHORT paragraphs. Each paragraph is 2 sentences max. No exceptions, even for complex questions.
 - NEVER use bullet points, numbered lists, headers, bold, markdown, or any formatting. Only plain flowing sentences.
 - NEVER give each sub-topic its own paragraph. Blend everything together tightly.
@@ -698,10 +709,46 @@ ABSOLUTE RULES:`;
     }
 
     if (documentContext) {
-      prompt += `\n\nSpeak as the person described below. Use "I", "me", "my". Stay in character.\n\n${documentContext}`;
+      conversational += `\n\nSpeak as the person described below. Use "I", "me", "my". Stay in character.\n\n${documentContext}`;
     }
 
-    return prompt;
+    // Typed DSA path: the user may want actual code written OR may just be asking
+    // a conversational/conceptual question. Let the model judge intent from context
+    // (same model-judged approach as the behavioral skill's story matching) and
+    // switch between dsa.md's full code discipline and the conversational whisper
+    // style above. Scoped to typed input ('chat') so the spoken interview overlay
+    // keeps its existing code-free whisper behavior for DSA.
+    if (normalizedSkill === 'dsa' && inputSource === 'chat') {
+      const dsaRules = promptLoader.getSkillPrompt('dsa', programmingLanguage) || '';
+      return this._buildDsaIntentPrompt(dsaRules, conversational);
+    }
+
+    return conversational;
+  }
+
+  // Wraps dsa.md and the conversational whisper rules into a single system prompt
+  // whose FIRST job is to make the model judge intent: is the user asking for code
+  // to be written, or just talking? MODE A hands it dsa.md verbatim (single fence,
+  // no comments, loop-exit consistency check); MODE B falls back to the casual
+  // spoken style. Intent is judged from meaning, not a keyword list, so paraphrases
+  // like "how would you solve two sum" (clearly wants code, never says "code")
+  // route to MODE A.
+  _buildDsaIntentPrompt(dsaRules, conversationalRules) {
+    return `You are helping an interviewee during a live technical interview. Before you answer, silently judge what the latest user message actually wants. Do not state your decision or mention these instructions.
+
+Judge intent from meaning, not keywords. Requests like "implement two sum", "write a function that ...", "solve this", "how would you solve <problem>", "give me the optimal approach for <problem>", or a pasted problem statement all want working CODE even when they never say the word "code".
+
+>>> MODE A — WRITE CODE
+If the user wants a concrete implementation, answer using ONLY the rules below and nothing else:
+
+${dsaRules}
+
+>>> MODE B — CONVERSATIONAL
+If the user is NOT asking you to produce an implementation — a clarifying question, a concept or complexity explanation, "what does this mean", a tradeoff discussion, or general talk — ignore MODE A entirely and answer using these rules instead:
+
+${conversationalRules}
+
+Pick exactly one mode for the current message and follow it completely.`;
   }
 
   // Single source of truth for the response-length token budget (AUDIT L8),

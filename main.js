@@ -598,7 +598,7 @@ class ApplicationController {
       // Process typed message with LLM in the same way as transcribed text
       setTimeout(async () => {
         try {
-          await this.processTranscriptionWithLLM(text);
+          await this.processTranscriptionWithLLM(text, 'chat');
         } catch (error) {
           logger.error("Failed to process chat message with LLM", {
             error: error.message,
@@ -1123,7 +1123,7 @@ class ApplicationController {
     }
   }
 
-  async processTranscriptionWithLLM(text) {
+  async processTranscriptionWithLLM(text, inputSource = 'speech') {
     try {
       // Validate input text
       if (!text || typeof text !== 'string' || text.trim().length === 0) {
@@ -1151,12 +1151,17 @@ class ApplicationController {
       // Check if current skill needs programming language context
       const skillsRequiringProgrammingLanguage = ['dsa'];
       const needsProgrammingLanguage = skillsRequiringProgrammingLanguage.includes(this.activeSkill);
+      // 'auto' means "let the model choose" — pass null so dsa.md isn't injected
+      // with a bogus "LANGUAGE: AUTO" block and enforceProgrammingLanguage doesn't
+      // tag fences ```auto (mirrors the screenshot path near the top of this file).
+      const lang = this.codingLanguage === 'auto' ? null : this.codingLanguage;
 
       const llmResult = await llmService.processTranscriptionWithIntelligentResponse(
         cleanText,
         this.activeSkill,
         [],
-        needsProgrammingLanguage ? this.codingLanguage : null
+        needsProgrammingLanguage ? lang : null,
+        inputSource
       );
 
       // Add LLM response to session memory
