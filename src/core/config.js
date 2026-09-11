@@ -40,7 +40,7 @@ class ConfigManager {
 
       llm: {
         groq: {
-          model: 'llama-3.1-8b-instant',
+          model: 'openai/gpt-oss-120b',
           // Groq removed meta-llama/llama-4-scout-17b-16e-instruct (now 404s). Its
           // replacement is qwen/qwen3.6-27b, confirmed via the live Groq /models
           // endpoint on this account: active:true, input_modalities:["text","image"]
@@ -48,7 +48,18 @@ class ConfigManager {
           visionModel: 'qwen/qwen3.6-27b',
           // Model rotation pools (each has independent rate limits on Groq).
           models: {
-            text: ['openai/gpt-oss-120b', 'llama-3.1-8b-instant', 'llama-3.3-70b-versatile'],
+            // Groq removed llama-3.1-8b-instant and llama-3.3-70b-versatile from this
+            // account: both are absent from the live /models listing and return 404
+            // "does not exist or you do not have access to it" on /chat/completions
+            // (verified 2026-09-11). Groq's docs still list them as Production/
+            // Enterprise, so this reads as an access-tier removal rather than a
+            // global shutdown — either way they are unusable on this key.
+            // Replacement openai/gpt-oss-20b: Production per Groq docs, active,
+            // 131072 ctx, tools + json_mode + structured_outputs + reasoning.
+            // Two entries, not three: gpt-oss-120b is already index 0, so reusing it
+            // in a third slot would retry the same model on a 429 and burn a
+            // rotation slot instead of reaching a distinct rate limit.
+            text: ['openai/gpt-oss-120b', 'openai/gpt-oss-20b'],
             vision: ['qwen/qwen3.6-27b']
           },
           maxRetries: 5,

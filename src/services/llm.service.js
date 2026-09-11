@@ -1063,21 +1063,44 @@ Pick exactly one mode for the current message and follow it completely.`;
       return { success: false, error: 'Service not initialized' };
     }
 
+    const model = config.get('llm.groq.model') || 'openai/gpt-oss-120b';
+
     try {
       const startTime = Date.now();
       const currentClient = this.clients[this.currentClientIndex];
       const response = await currentClient.chat.completions.create({
         messages: [{ role: 'user', content: 'Test connection. Please respond with "OK".' }],
-        model: config.get('llm.groq.model') || 'llama-3.3-70b-versatile',
-        max_tokens: 10
+        model,
+        // The text pool runs reasoning models (gpt-oss-*), which spend tokens on
+        // an internal reasoning pass before emitting any content. At max_tokens:10
+        // the entire budget went to reasoning and content came back '' — so this
+        // check reported success:true on an empty answer and could never fail.
+        // 256 covers the reasoning pass plus a real reply (measured on
+        // gpt-oss-120b: ~55 reasoning tokens + ~145 content).
+        max_tokens: 256
       }, {
         timeout: config.get('llm.groq.timeout') || 60000
       });
       const latency = Date.now() - startTime;
 
+      const choice = response.choices?.[0];
+      const content = choice?.message?.content;
+
+      // A health check that cannot fail is not a health check. An empty
+      // completion means the model returned nothing usable even though the
+      // HTTP call succeeded — same silent-failure class as the finish_reason
+      // gap on the main request path.
+      if (!content || !content.trim()) {
+        return {
+          success: false,
+          error: `Model ${model} returned an empty completion (finish_reason: ${choice?.finish_reason ?? 'unknown'})`,
+          latency
+        };
+      }
+
       return {
         success: true,
-        response: response.choices[0].message.content,
+        response: content,
         latency
       };
     } catch (error) {
