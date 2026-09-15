@@ -41,11 +41,12 @@ class ConfigManager {
       llm: {
         groq: {
           model: 'openai/gpt-oss-120b',
-          // Groq removed meta-llama/llama-4-scout-17b-16e-instruct (now 404s). Its
-          // replacement is qwen/qwen3.6-27b, confirmed via the live Groq /models
-          // endpoint on this account: active:true, input_modalities:["text","image"]
-          // (multimodal), context 131072, max_output 16384. Owned by Alibaba Cloud.
-          visionModel: 'qwen/qwen3.6-27b',
+          // Groq removed meta-llama/llama-4-scout-17b-16e-instruct, then
+          // qwen/qwen3.6-27b (404 model_not_found, gone from /models 2026-09-15).
+          // qwen/qwen3.8-27b is the only image-capable model left on this account,
+          // confirmed via the live Groq /models endpoint: active:true,
+          // input_modalities:["text","image"], context 131042, max_output 16384.
+          visionModel: 'qwen/qwen3.8-27b',
           // Model rotation pools (each has independent rate limits on Groq).
           models: {
             // Groq removed llama-3.1-8b-instant and llama-3.3-70b-versatile from this
@@ -60,7 +61,7 @@ class ConfigManager {
             // in a third slot would retry the same model on a 429 and burn a
             // rotation slot instead of reaching a distinct rate limit.
             text: ['openai/gpt-oss-120b', 'openai/gpt-oss-20b'],
-            vision: ['qwen/qwen3.6-27b']
+            vision: ['qwen/qwen3.8-27b']
           },
           maxRetries: 5,
           timeout: 60000,
