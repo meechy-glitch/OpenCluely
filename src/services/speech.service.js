@@ -241,10 +241,12 @@ class SpeechService extends EventEmitter {
       this.emit('error', errorMsg);
       return;
     }
-    if (this.isRecording) {
-      logger.warn('Recording already in progress');
-      return;
-    }
+    // No `this.isRecording` gate here: it's a lagging mirror, only updated when
+    // the worker acks, and it's also set by a system-audio session. When a
+    // system-capture failure falls back to mic, stopSystemSession() + this call
+    // run in the same tick, the stale `true` from the session being torn down
+    // dropped the start, and NOTHING recorded. The worker processes commands
+    // in order and ignores a duplicate start itself (speech-worker.js).
     this._sendToWorker({ type: 'start' });
   }
 

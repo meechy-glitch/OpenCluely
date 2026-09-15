@@ -210,6 +210,27 @@ class ApplicationController {
         logger.warn("setDisplayMediaRequestHandler INVOKED", {
           invokeCount: this._displayMediaDiag.invokeCount,
         });
+
+        // Answer exactly once, and never let the answer throw out of this async
+        // handler: Electron ignores the handler's promise, so a throw here becomes
+        // an unhandled rejection, which the winston logger (exitOnError) turns into
+        // process.exit(1) — killing window init on startup when Screen Recording
+        // is unavailable. Deny with null: Electron treats null/undefined as a clean
+        // "no stream" (renderer's getDisplayMedia rejects -> startCapture's mic
+        // fallback). callback({}) is NOT a denial on Electron 43 — with video
+        // requested it throws "Video was requested, but no video stream was provided".
+        let answered = false;
+        const answer = (streams) => {
+          if (answered) return;
+          answered = true;
+          try {
+            callback(streams);
+          } catch (e) {
+            this._displayMediaDiag.lastResult = "callback-threw:" + ((e && e.message) || String(e));
+            logger.error("display-media callback threw — request denied", { message: (e && e.message) || String(e) });
+          }
+        };
+
         try {
           const sources = await desktopCapturer.getSources({ types: ["screen"] });
           this._displayMediaDiag.lastSourceCount = sources ? sources.length : 0;
@@ -220,17 +241,20 @@ class ApplicationController {
           });
           if (!sources || sources.length === 0) {
             this._displayMediaDiag.lastResult = "no-screen-sources";
-            logger.warn("No screen source available for loopback capture — callback({})");
-            callback({}); // renderer's getDisplayMedia rejects -> mic fallback
+            logger.warn("No screen source available for loopback capture — denying (mic fallback)");
+            answer(null);
             return;
           }
           this._displayMediaDiag.lastResult = "granted-loopback";
           logger.warn("Granting loopback audio", { videoSource: sources[0].name });
-          callback({ video: sources[0], audio: "loopback" });
+          answer({ video: sources[0], audio: "loopback" });
         } catch (e) {
-          this._displayMediaDiag.lastResult = "error:" + (e && e.message);
-          logger.error("setDisplayMediaRequestHandler threw", { name: e && e.name, message: e && e.message, stack: e && e.stack });
-          callback({});
+          // Missing Screen Recording permission lands here: getSources rejects with
+          // a bare string ("Failed to get sources."), so read message OR the value.
+          const message = (e && e.message) || String(e);
+          this._displayMediaDiag.lastResult = "error:" + message;
+          logger.error("setDisplayMediaRequestHandler threw — denying (mic fallback)", { name: e && e.name, message, stack: e && e.stack });
+          answer(null);
         }
       });
     } else {
