@@ -140,30 +140,46 @@ class LLMService {
   }
 
   // --- Two-stage screenshot pipeline -------------------------------------
-  // Stage 1: pure transcription. llama-4-scout reads the image and emits the
-  // problem text verbatim — nothing else. Deliberately isolated from the skill
-  // path: NO dsa.md, NO skill/mode/language injection, NO buildImageMessages.
-  // Loading the weaker vision model with reading + reasoning + code-writing at
-  // once was the source of the K-Means loop-exit desync (6/6). Here it only
-  // reads; gpt-oss-120b (proven 4/4 on that bug) does the reasoning in stage 2.
+  // Stage 1: pure transcription. The vision model (qwen/qwen3.8-27b) reads the
+  // image and emits the problem text verbatim — nothing else. Deliberately
+  // isolated from the skill path: NO dsa.md, NO skill/mode/language injection,
+  // NO buildImageMessages. Loading the vision model with reading + reasoning +
+  // code-writing at once was the source of the K-Means loop-exit desync (6/6).
+  // Here it only reads; gpt-oss-120b (proven 4/4 on that bug) does the
+  // reasoning in stage 2.
   //
-  // Budget: transcription length is bounded by the problem statement itself,
-  // not by an answer that must restate the problem AND emit full code — so it
-  // is much smaller than the 1600 vision-answer budget.
-  //
-  // Empirically derived on llama-4-scout at the runtime generation params
-  // (temperature 0.7, top_p 0.95), 4 distinct real screenshots × 3 samples
-  // each, observed at a 2048 cap so nothing truncated:
-  //   K-Means (long, multi-part + code stub) 179/179/179  finish_reason stop
-  //   BFS shortest-path (medium)             174/174/172  stop
-  //   Two-pointer container (short)           95/ 95/ 98  stop
-  //   DP longest-increasing-path (short)      67/ 65/ 67  stop
-  // Real ceiling = 179 completion tokens; all 12/12 finished naturally (stop),
-  // output stable across samples. 512 ≈ 2.9× that ceiling — deliberate headroom
-  // for full-length problems that include Example/Constraints blocks the test
-  // crops omitted, which can roughly double the longest observed. The provisional
-  // 800 was retired as ~4.5× over the measured ceiling.
-  TRANSCRIPTION_MAX_TOKENS = 512;
+  // Budget: measured 2026-09-15 on qwen/qwen3.8-27b with the production Stage-1
+  // request (runtime params temperature 0.7 / top_p 0.95, reasoning_effort
+  // 'none') on FULL, uncropped LeetCode pages (statement + examples +
+  // constraints + Python3 template). Completion tokens, all finish "stop" with
+  // template + constraints present unless noted:
+  //   743  Network Delay Time (short)     351
+  //   1146 Snapshot Array (short design)  496 / 529 / 479
+  //   68   Text Justification (medium)    599 / 592 / 642
+  //   146  LRU Cache (medium design)      623 / 627 / 682
+  //   1226 Dining Philosophers (long)     16/17 finished (15 measured 797–895); 1/17 ran past 1000
+  //   2353 Food Rating System (long)      931 (stop, template omitted) / >1000 / >1000
+  //   2296 Text Editor (long)             1046
+  //   1396 Underground System (longest)   1716 / 1720
+  // Typical short/medium pages need 480–680; long ones 800–1720. The first
+  // attempt uses the tier's per-request maximum (1000, see below) so every page
+  // up to that fits in ONE call: a lower first attempt (512 truncated 7/9
+  // typical samples) would force a retry on most screenshots and waste the
+  // cut-off tokens against the 1000/min output limit. A high cap does not cost
+  // throughput: Groq reserves min(max_tokens, estimate from recent outputs), not
+  // max_tokens. Pages over 1000 cannot be transcribed in one request on this
+  // tier and fail loudly. (The earlier 512 was calibrated on llama-4-scout with
+  // CROPPED screenshots, ceiling 179 — not representative of full pages.)
+  TRANSCRIPTION_MAX_TOKENS = 1000;
+
+  // Truncation-guard retry budget = the largest output Groq accepts per request
+  // for qwen/qwen3.8-27b on this account (on_demand tier, OTPM limit 1000).
+  // Measured 2026-09-15: max_tokens=1100 is rejected outright ("Request too
+  // large… Limit 1000"), even after a cooldown; max_tokens=1000 is accepted.
+  // So no retry above 1000 is possible on this tier. With the first attempt
+  // already at 1000 the retry is dormant; it only fires if the first-attempt
+  // cap is ever lowered below this (or the tier is upgraded and this raised).
+  TRANSCRIPTION_RETRY_MAX_TOKENS = 1000;
 
   buildTranscriptionMessages(imageDataUrl) {
     // Minimal, skill-agnostic prompt. No system prompt at all.
@@ -206,10 +222,12 @@ class LLMService {
     const imageUrl = `data:${mimeType};base64,${base64Image}`;
     const messages = this.buildTranscriptionMessages(imageUrl);
 
-    const meta = {};
+    let meta = {};
+    let budget = this.TRANSCRIPTION_MAX_TOKENS;
+    let attempts = 1;
     let transcript;
     try {
-      // isVision=true → vision model pool (qwen/qwen3.6-27b). Own pinned budget via
+      // isVision=true → vision model pool (qwen/qwen3.8-27b). Own pinned budget via
       // the maxTokens override, NOT the mode-based vision budget.
       //
       // qwen3.6-27b is a REASONING model (unlike the old scout). Left to default it
@@ -222,9 +240,28 @@ class LLMService {
       // reasoning in Stage 2 is untouched.
       transcript = await this.executeRequest(messages, true, {
         meta,
-        maxTokens: this.TRANSCRIPTION_MAX_TOKENS,
+        maxTokens: budget,
         extraParams: { reasoning_effort: 'none' }
       });
+
+      // Truncation guard, part 1: a "length" finish means the transcript was cut
+      // off, which silently drops the constraints and the code template that
+      // Stage 2 relies on. Retry once at the largest budget the tier allows.
+      if (meta.finishReason === 'length' && this.TRANSCRIPTION_RETRY_MAX_TOKENS > budget) {
+        logger.warn('Stage 1 transcription cut off — retrying with a larger budget', {
+          budget,
+          retryBudget: this.TRANSCRIPTION_RETRY_MAX_TOKENS,
+          requestId: this.requestCount
+        });
+        budget = this.TRANSCRIPTION_RETRY_MAX_TOKENS;
+        attempts++;
+        meta = {};
+        transcript = await this.executeRequest(messages, true, {
+          meta,
+          maxTokens: budget,
+          extraParams: { reasoning_effort: 'none' }
+        });
+      }
     } catch (error) {
       this.errorCount++;
       logger.error('Stage 1 transcription failed', {
@@ -244,8 +281,28 @@ class LLMService {
       transcriptLength: cleaned.length,
       finishReason: meta.finishReason,
       completionTokens: meta.completionTokens,
+      budget,
+      attempts,
       requestId: this.requestCount
     });
+
+    // Truncation guard, part 2: still cut off at the largest allowed budget.
+    // Never hand a partial problem to Stage 2 — it would solve something
+    // incomplete (e.g. without the template's signatures) and look confident.
+    if (meta.finishReason === 'length') {
+      this.errorCount++;
+      logger.error('Stage 1 transcription cut off at max budget — refusing to solve a partial problem', {
+        budget,
+        attempts,
+        transcriptLength: cleaned.length,
+        requestId: this.requestCount
+      });
+      throw new Error(
+        `Screenshot transcription was cut off at the ${budget}-token limit, so the problem text is ` +
+        `incomplete (the constraints and code template would be missing). Not solving a partial problem. ` +
+        `Capture a tighter region: the problem statement, constraints and code template.`
+      );
+    }
 
     // Validate it looks like a real problem statement, not empty/garbage.
     // Under ~20 chars can't be a problem; reject loudly rather than solve noise.

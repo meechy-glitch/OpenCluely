@@ -1508,6 +1508,15 @@
           }
         });
 
+        // Screenshot pipeline failures (e.g. Stage 1 cut off, vision model
+        // unavailable). main.js broadcasts 'ocr-error' but nothing listened, so a
+        // failed screenshot just made the loading indicator vanish silently.
+        whysperAPI.onOcrError((event, data) => {
+          if (data && data.error) {
+            addMessage(`Screenshot failed: ${data.error}`, 'error');
+          }
+        });
+
         // Listen for other events
         whysperAPI.onRecordingStarted(() => {
           handleRecordingStarted();
