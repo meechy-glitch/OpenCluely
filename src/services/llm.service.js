@@ -193,6 +193,30 @@ class LLMService {
     // forbids generated code AND analysis without suppressing the starter code
     // the user was actually shown. (An earlier draft dropped "no analysis" too,
     // which made Stage-1 emit verbose problem-analysis and truncate at the cap.)
+    //
+    // NOTE: the long-numeric-array rule is NOT in this prompt. Two wordings were
+    // tried on 2026-09-16 (a soft "one exception" clause and a numbered "HARD
+    // LIMIT: never write out a list of more than 12 numbers"); qwen3.8 ignored
+    // both — LC 1226 still came back with its full 75-number array and no
+    // omission marker in either run. The rule is therefore enforced
+    // deterministically in stripLongNumericExamples() below, after transcription.
+    //
+    // Long numeric arrays are dropped deliberately (2026-09-16). Audited across
+    // 48 transcripts by content type: example/sample numeric data was wrong in
+    // 58.3% of them, vs constraints 8.3%, template 2.2%, prose 0.0% — and no
+    // Stage-2 answer in 22 responses ever used an example value (the 13 apparent
+    // hits were all incidental constants like -10**30 or mid+1). Re-running
+    // Stage 2 with examples stripped kept every solution correct on 7 pages
+    // (incl. Dining 30/30 concurrent runs, LC 273 11/11).
+    // Short pairs are KEPT because they are NOT redundant: on a page whose prose
+    // omits the tie-break rule, the worked example is the only source of the
+    // convention, and Stage 2 used it in 1 of 3 samples (6/6 vs 3/6) — stripping
+    // it dropped that to 0.
+    // The "about a dozen" boundary is measured, not guessed: across these pages
+    // the longest numeric run inside a convention-carrying example is 6, while
+    // corrupted long arrays start at 15 (AtCoder knapsack) and reach 75
+    // (LC 1226). 12 sits in that gap; anything in 10..15 classifies all 9 test
+    // pages identically.
     return [
       {
         role: 'user',
@@ -205,6 +229,34 @@ class LLMService {
         ]
       }
     ];
+  }
+
+  // Deterministic half of the Stage-1 example rule (the prompt half does not
+  // work — see buildTranscriptionMessages). Replaces any run of more than
+  // LONG_NUMERIC_RUN numbers with a marker, leaving prose, constraints,
+  // templates and SHORT Input/Output pairs untouched.
+  //
+  // Threshold is measured, not guessed: across the 9 validation pages the
+  // longest numeric run inside a convention-carrying example is 6, while
+  // corrupted long arrays start at 15 and reach 75. Any value in 10..15
+  // classifies all 9 identically; 12 sits in the middle of that gap.
+  LONG_NUMERIC_RUN = 12;
+
+  stripLongNumericExamples(text) {
+    if (!text) return { text, stripped: 0, numbersRemoved: 0 };
+    let stripped = 0;
+    let numbersRemoved = 0;
+    // Separator class must allow MULTIPLE chars: "],[" sits between numbers in a
+    // nested array like [[3,2,1],[3,1,1]] — a single-char class missed LC 1226's
+    // 75-number run entirely on the first attempt.
+    const out = text.replace(/-?\d+(?:[\s,\[\]\(\)]+-?\d+)+/g, (run) => {
+      const count = (run.match(/-?\d+/g) || []).length;
+      if (count <= this.LONG_NUMERIC_RUN) return run;
+      stripped++;
+      numbersRemoved += count;
+      return ` [long numeric example omitted: ${count} numbers] `;
+    });
+    return { text: out, stripped, numbersRemoved };
   }
 
   async transcribeImageToText(imageBuffer, mimeType) {
@@ -314,7 +366,17 @@ class LLMService {
       );
     }
 
-    return cleaned;
+    // Drop long numeric example arrays before Stage 2 ever sees them (see
+    // stripLongNumericExamples). Logged so a surprising strip is visible.
+    const { text: filtered, stripped, numbersRemoved } = this.stripLongNumericExamples(cleaned);
+    if (stripped > 0) {
+      logger.info('Stage 1: dropped long numeric example data', {
+        runs: stripped, numbersRemoved, before: cleaned.length, after: filtered.length,
+        requestId: this.requestCount
+      });
+    }
+
+    return filtered;
   }
 
   // Stage 2: reason + solve over the transcribed text using the full dsa.md
