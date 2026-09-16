@@ -178,11 +178,12 @@ Key behaviours and their consequences:
 ## 6. Data flow B — Screenshot (vision) path
 
 Separate trigger, separate model, separate routing. From `Cmd+Shift+S` or the `take-screenshot`
-IPC → `triggerScreenshotOCR()` (`main.js:835-931`):
+IPC → `triggerScreenshotOCR()` (`main.js:1030-1148`):
 
 ```
- hide all visible windows (so the overlay isn't in the shot)   main.js:845-850
-   │  150ms delay for OS to settle / destroy native dropdowns
+ hide all visible windows (so the overlay isn't in the shot)   main.js:1043-1056
+   │  awaits each window's own 'hide' event (400ms per-window safety net),
+   │  then a 50ms settle for native dropdowns the OS draws itself (AUDIT M1)
    ▼
  captureService.captureAndProcess()                            capture.service.js:30-65
    ├─ desktopCapturer.getSources({types:['screen']}) at display resolution
@@ -190,20 +191,28 @@ IPC → `triggerScreenshotOCR()` (`main.js:835-931`):
    ├─ optional crop to area
    └─ encode toJPEG(80) → { imageBuffer, mimeType:'image/jpeg' }
    ▼
- restore windows (showOnCurrentDesktop)                        main.js:857-863
+ restore windows (showOnCurrentDesktop)                        main.js:1063-1068
    ▼
- windowManager.showLLMLoading()   (spinner in llm-response win) main.js:865
+ windowManager.showLLMLoading()   (spinner in llm-response win) main.js:1070
    ▼
- llm.service.processImageWithSkill(buffer, mime, skill, recent, lang)  llm.service.js:61-138
-   ├─ skill system prompt (prompts/dsa.md, + language directive)
-   ├─ user message = formatImageInstruction(skill, lang) + base64 data URL image
-   ├─ executeRequest(messages, isVision=true) → vision model pool   llm.service.js:442-443
-   └─ on error: returns "[Vision Model Error]: ..." as the answer (not a throw)  :128-137
+ STAGE 1  llm.service.transcribeImageToText(buffer, mime)      llm.service.js:262
+   ├─ vision model (config llm.groq.visionModel) transcribes the page to text
+   ├─ budget TRANSCRIPTION_MAX_TOKENS; finish_reason 'length' → retry, then throw
+   └─ long numeric example runs dropped before Stage 2 (stripLongNumericExamples)
    ▼
- sessionManager.addModelResponse(..., isImageAnalysis:true)
+ STAGE 2  llm.service.solveTextWithSkill(text, skill, lang)    llm.service.js:387
+   └─ full prompts/dsa.md system prompt, reasoning over the TEXT (no image)
    ▼
- hide llm-response window; show chat window; broadcast 'llm-response' → chat shows answer  main.js:897-910
+ sessionManager.addModelResponse(..., isImageAnalysis:true)    main.js:1106
+   ▼
+ hide llm-response window; show chat window; broadcast 'llm-response' → chat shows answer  main.js:1114-1127
 ```
+
+Stage 1 never silently feeds a bad transcript to Stage 2: if it throws, the error propagates to
+`triggerScreenshotOCR`'s catch and surfaces via `broadcastOCRError` (audit C1/H4).
+`processImageWithSkill()` (`llm.service.js:76`) was the single-call predecessor to this pipeline and
+now has **no production callers** — only a comment at `main.js:1085` and the older spec docs
+under `docs/superpowers/` still mention it.
 
 Despite the name `triggerScreenshotOCR`, there is **no OCR** — the raw JPEG is sent to a Groq vision
 model and the model reads the image directly. The "OCR" naming is legacy. The answer is routed to the
@@ -254,9 +263,13 @@ anti-screen-capture mechanism, `:520-524`). Stealth/visibility is enforced aggre
   attempts to pin them to the current macOS Space without following Space switches.
 - Process/app name + dock icon are continuously rewritten to a chosen disguise
   (`main.js:1251-1408`), with repeated timed re-applications.
-- **Screen-sharing auto-hide is *intended*** (`checkScreenSharingStatus`, `:830-849`) to hide windows
-  when a screen share starts — but as written the detection never updates its flag, so it never fires
-  (see AUDIT high-severity finding).
+- **Screen-sharing detection is advisory only.** `checkScreenSharingStatus` polls `desktopCapturer`
+  every 5 s and sets `isScreenBeingShared`, which drives logging and reported state and **nothing
+  else**. It used to hide windows and move them to `(-10000, -10000)`; that was a real, visible hide
+  that removed the overlay from the *user's own* display, duplicating — and degrading — what
+  `setContentProtection(true)` already does correctly (invisible to capture, visible to the user).
+  The detector is scoped to `types: ['screen']`; matching names of arbitrary open `'window'` sources
+  meant a merely-open Teams/Zoom/Discord window counted as an active share.
 
 `main` and `llmResponse` are "bound" into a vertical column and moved together
 (`positionBoundWindows`/`moveBoundWindows`). Active display is tracked by polling the cursor's display

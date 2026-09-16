@@ -14,8 +14,10 @@ class WindowManager {
     this.desktopWatcher = null;
     this.lastActiveSpace = null;
     this.screenSharingWatcher = null;
+    // Observable state only. This flag must NOT gate any user-facing behaviour:
+    // the anti-capture guarantee is setContentProtection(true), applied
+    // unconditionally per window in applyStealthMeasures.
     this.isScreenBeingShared = false;
-    this.wasVisibleBeforeSharing = false;
     this.isInitialized = false;
     this.isInitializing = false;
     this.isRecording = false;
@@ -821,8 +823,12 @@ class WindowManager {
 
   async checkScreenSharingStatus() {
     try {
+      // 'screen' ONLY. With types: ['screen', 'window'] this enumerated every
+      // open window on the system, so a Microsoft Teams / Zoom / Discord window
+      // that was merely OPEN — not in a call, not sharing — matched the needle
+      // list and latched isScreenBeingShared true for as long as the app ran.
       const sources = await desktopCapturer.getSources({
-        types: ['screen', 'window'],
+        types: ['screen'],
         thumbnailSize: { width: 1, height: 1 }
       });
 
@@ -832,13 +838,10 @@ class WindowManager {
       const sharingNow = this._detectSharingFromSources(sources);
 
       if (wasSharing !== sharingNow) {
+        this.isScreenBeingShared = sharingNow;
         if (sharingNow) {
-          // Remember visibility before we hide, so restore works on stop.
-          this.wasVisibleBeforeSharing = this.isVisible;
-          this.isScreenBeingShared = true;
           this.handleScreenSharingStarted();
         } else {
-          this.isScreenBeingShared = false;
           this.handleScreenSharingStopped();
         }
       }
@@ -851,11 +854,13 @@ class WindowManager {
    * Best-effort detection of an active screen share/recording.
    *
    * NOTE: there is no portable, reliable OS API to know "someone is capturing my
-   * screen right now". This heuristic matches the capture windows of common
-   * conferencing apps. The real defense against the overlay leaking into a share
-   * is setContentProtection(true) (applied per-window in applyStealthMeasures);
-   * this auto-hide is an additional best-effort layer, and the manual
-   * Cmd/Ctrl+Shift+V toggle is the guaranteed control.
+   * screen right now". The real defense against the overlay leaking into a share
+   * is setContentProtection(true) (applied per-window in applyStealthMeasures,
+   * unconditionally, for the life of the window); the manual Cmd/Ctrl+Shift+V
+   * toggle is the guaranteed user control. This heuristic is advisory ONLY — it
+   * drives logging and reported state, never visibility. It is deliberately
+   * scoped to 'screen' sources: name-matching against arbitrary open WINDOWS
+   * confused "a conferencing app is running" with "a share is active".
    */
   _detectSharingFromSources(sources) {
     if (!Array.isArray(sources)) return false;
@@ -874,7 +879,6 @@ class WindowManager {
   startScreenSharingMode() {
     if (!this.isScreenBeingShared) {
       this.isScreenBeingShared = true;
-      this.wasVisibleBeforeSharing = this.isVisible;
       this.handleScreenSharingStarted();
     }
   }
@@ -886,24 +890,41 @@ class WindowManager {
     }
   }
 
+  /**
+   * Screen sharing started.
+   *
+   * This deliberately does NOT hide or move any window. It used to call
+   * window.hide() + setPosition(-10000, -10000), which is a real, visible hide:
+   * the overlay vanished from the USER'S OWN display, not just from the remote
+   * viewer. That was redundant as well as wrong — setContentProtection(true) is
+   * already active on every window and excludes it from capture while leaving it
+   * on screen for the user, which is the behaviour the design intends
+   * (see applyStealthMeasures and ARCHITECTURE.md §9).
+   *
+   * All we do here is re-assert content protection, so the guarantee holds even
+   * if something cleared it, and record the state.
+   */
   handleScreenSharingStarted() {
-    logger.info('Screen sharing detected - hiding windows');
-    
-    this.windows.forEach((window, type) => {
+    let reasserted = 0;
+    this.windows.forEach((window) => {
       if (!window.isDestroyed()) {
-        window.hide();
-        window.setPosition(-10000, -10000);
+        try {
+          window.setContentProtection(true);
+          reasserted++;
+        } catch (error) {
+          logger.debug('Content protection not supported on this platform');
+        }
       }
+    });
+
+    logger.info('Screen sharing detected - windows stay visible to the user, excluded from capture', {
+      contentProtectionReasserted: reasserted
     });
   }
 
   handleScreenSharingStopped() {
-    logger.info('Screen sharing ended - restoring windows');
-    
-    if (this.wasVisibleBeforeSharing) {
-      this.moveWindowsToActiveScreen();
-      this.showAllWindows();
-    }
+    // Nothing to restore: nothing was hidden. Content protection stays on.
+    logger.info('Screen sharing ended');
   }
 
   switchToWindow(windowType) {
@@ -914,10 +935,6 @@ class WindowManager {
 
     if (!this.windowConfigs[windowType]) {
       logger.warn('Attempted to switch to unknown window type', { windowType });
-      return;
-    }
-
-    if (this.isScreenBeingShared) {
       return;
     }
 
@@ -935,10 +952,6 @@ class WindowManager {
   }
 
   showAllWindows() {
-    if (this.isScreenBeingShared) {
-      return;
-    }
-
     this.windows.forEach((window, type) => {
       if (type !== 'llmResponse') { // Don't show LLM response unless it has content
         this.showOnCurrentDesktop(window);
@@ -968,11 +981,10 @@ class WindowManager {
     logger.info('All windows hidden');
   }
 
+  // Cmd/Ctrl+Shift+V. Documented as the guaranteed manual control, so it must
+  // work unconditionally — it used to return early while isScreenBeingShared was
+  // set, which is exactly when the user most needs it.
   toggleVisibility() {
-    if (this.isScreenBeingShared) {
-      return this.isVisible;
-    }
-
     if (this.isVisible) {
       this.hideAllWindows();
     } else {
@@ -1144,11 +1156,6 @@ class WindowManager {
       skill: metadata.skill
     });
 
-    if (this.isScreenBeingShared) {
-      logger.warn('LLM response blocked due to screen sharing mode');
-      return;
-    }
-
     const llmWindow = this.windows.get('llmResponse');
     if (!llmWindow) {
       logger.error('LLM response window not available');
@@ -1185,11 +1192,6 @@ class WindowManager {
   }
 
   showLLMLoading() {
-    if (this.isScreenBeingShared) {
-      logger.warn('LLM loading blocked due to screen sharing mode');
-      return;
-    }
-
     const llmWindow = this.windows.get('llmResponse');
     if (llmWindow) {
       logger.debug('Showing LLM loading state');
@@ -1215,8 +1217,6 @@ class WindowManager {
   }
 
   showSettings() {
-    if (this.isScreenBeingShared) return;
-
     const settingsWindow = this.windows.get('settings');
     if (settingsWindow) {
       this.showOnCurrentDesktop(settingsWindow);
@@ -1240,7 +1240,7 @@ class WindowManager {
 
   expandLLMWindow(contentMetrics = null) {
     const llmWindow = this.windows.get('llmResponse');
-    if (!llmWindow || this.isScreenBeingShared) return;
+    if (!llmWindow) return;
 
     const optimalSize = this.calculateOptimalWindowSize(contentMetrics);
     
@@ -1430,8 +1430,6 @@ class WindowManager {
   }
 
   trackActiveScreen() {
-    if (this.isScreenBeingShared) return;
-
     const cursorPoint = screen.getCursorScreenPoint();
     const activeDisplay = screen.getDisplayNearestPoint(cursorPoint);
     
@@ -1447,7 +1445,7 @@ class WindowManager {
   }
 
   moveWindowsToActiveScreen() {
-    if (!this.currentDisplay || this.isScreenBeingShared) return;
+    if (!this.currentDisplay) return;
 
     const { x: displayX, y: displayY, width: displayWidth, height: displayHeight } = this.currentDisplay.workArea;
     
@@ -1538,8 +1536,6 @@ class WindowManager {
   }
 
   trackDesktopChanges() {
-    if (this.isScreenBeingShared) return;
-
     // Simplified tracking - just log changes
     if (process.platform === 'darwin') {
       const cursorPoint = screen.getCursorScreenPoint();
