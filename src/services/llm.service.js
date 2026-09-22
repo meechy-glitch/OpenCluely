@@ -259,6 +259,104 @@ class LLMService {
     return { text: out, stripped, numbersRemoved };
   }
 
+  // ── MISSING-CONTENT DETECTOR (logged, NOT enforced) ───────────────────────
+  // Named heuristic: "figure-gap". Passive signal for RISK CLASS 1 sub-risk 1b
+  // (Stage 1 silently omits diagram content — measured at 12/12 omission across
+  // LC 98, LC 973 and an ablated LC 112). It NEVER blocks, alters or rejects a
+  // transcript; it only emits one info log so real-world precision accumulates
+  // on its own. Promote to a gate only once enough logged cases justify it.
+  //
+  // Deictic vocabulary shared by tells A and B.
+  FIGURE_REFERENCE = /\b(shown above|shown below|the figure|in the figure|the diagram|in the diagram|the image|the picture|as shown|pictured|illustrated above|the tree above|the graph above|the tree shown|the graph shown)\b/i;
+  // Attribution phrasing mentions an image without depending on it. LC 1226's
+  // real page says "the image above are taken from wikipedia.org", which made a
+  // naive tell A fire on 18 transcripts that had lost nothing.
+  FIGURE_ATTRIBUTION = /\b(taken from|courtesy of|source:|wikipedia|wikimedia|public domain|cc by)\b/i;
+
+  detectPossibleMissingContent(text) {
+    const tells = [];
+    if (!text) return { tells, detail: {} };
+    const detail = {};
+    const lines = text.split('\n');
+
+    // TELL A — a figure is referenced but nothing describes it, and the mention
+    // is not a mere attribution/credit line.
+    const referring = lines.filter(
+      (l) => this.FIGURE_REFERENCE.test(l) && !this.FIGURE_ATTRIBUTION.test(l)
+    );
+    if (referring.length > 0) {
+      tells.push('figure-referenced-not-described');
+      detail.figureReferences = referring.slice(0, 3).map((l) => l.trim().slice(0, 90));
+    }
+
+    // An example's input is a REGION, not a line: qwen3.8 wraps long arrays, and
+    // sometimes puts "Input:" on its own line with the values beneath. Reading
+    // single lines made tell C fire on two text-justification transcripts whose
+    // data was entirely present, just wrapped.
+    const inputLines = this._inputRegions(text);
+
+    // TELL B — the reference sits in a DATA position: an Input: region names the
+    // figure instead of giving a value ("Input: the tree shown above, k = 22").
+    const deicticInputs = inputLines.filter((l) => this.FIGURE_REFERENCE.test(l));
+    if (deicticInputs.length > 0) {
+      tells.push('input-refers-to-figure');
+      detail.deicticInputs = deicticInputs.slice(0, 3).map((l) => l.trim().slice(0, 90));
+    }
+
+    // TELL C — structural gap: a parameter that SOME examples supply is absent
+    // from others. Strongest of the three (4/4 true positives, 0/23 false on the
+    // 2026-09-17 corpus) because it never reasons about images at all — it asks
+    // whether the transcript is internally complete against the signature it
+    // also transcribed. Must be PER EXAMPLE: LC 112's `root = []` in Example 3
+    // masked the gap in Examples 1-2 when coverage was checked transcript-wide.
+    const sig = this._solutionSignature(text);
+    if (sig && sig.params.length > 0 && inputLines.length > 0) {
+      const coverage = inputLines.map((line) =>
+        sig.params.filter((p) => new RegExp(`\\b${p}\\s*=`).test(line)).length
+      );
+      const best = Math.max(...coverage);
+      if (coverage.some((c) => c < best)) {
+        tells.push('example-missing-parameter');
+        detail.signature = `${sig.name}(${sig.params.join(', ')})`;
+        detail.perExampleCoverage = coverage.map((c) => `${c}/${sig.params.length}`).join(' ');
+      }
+    }
+    return { tells, detail };
+  }
+
+  // Text of each example's Input, from the "Input:" marker up to whatever ends
+  // it (Output/Explanation/the next Example/Constraints), so wrapped values and
+  // values on the line below the marker are still seen.
+  _inputRegions(text) {
+    const regions = [];
+    const re = /^[ \t]*Input:/gim;
+    let m;
+    while ((m = re.exec(text)) !== null) {
+      const rest = text.slice(m.index);
+      const stop = rest.slice(1).search(/^[ \t]*(Output|Explanation|Example|Constraints|Code)\b/im);
+      regions.push(stop === -1 ? rest : rest.slice(0, stop + 1));
+    }
+    return regions;
+  }
+
+  // Last non-commented `def name(self, ...)` that is not __init__. The commented
+  // TreeNode/ListNode __init__ block appears FIRST in most templates and is not
+  // the solution signature — matching it made tell C fire on every tree page.
+  _solutionSignature(text) {
+    let found = null;
+    for (const line of text.split('\n')) {
+      if (line.trim().startsWith('#')) continue;
+      const m = line.match(/def\s+(\w+)\s*\(\s*self\s*,\s*([^)]*)\)/);
+      if (!m || m[1] === '__init__') continue;
+      const params = m[2]
+        .split(',')
+        .map((p) => p.split(':')[0].split('=')[0].trim())
+        .filter((p) => p && p !== 'self');
+      found = { name: m[1], params };
+    }
+    return found;
+  }
+
   async transcribeImageToText(imageBuffer, mimeType) {
     if (!this.isInitialized) {
       throw new Error('LLM service not initialized. Check Groq API key configuration.');
@@ -372,6 +470,18 @@ class LLMService {
     if (stripped > 0) {
       logger.info('Stage 1: dropped long numeric example data', {
         runs: stripped, numbersRemoved, before: cleaned.length, after: filtered.length,
+        requestId: this.requestCount
+      });
+    }
+
+    // Passive "figure-gap" signal. Logged only — never blocks, never edits the
+    // transcript. Every screenshot solve and every harness category run emits a
+    // data point automatically, so precision accrues without anyone remembering
+    // to look. See detectPossibleMissingContent.
+    const { tells, detail } = this.detectPossibleMissingContent(filtered);
+    if (tells.length > 0) {
+      logger.info('Stage 1: transcript may be missing content shown in the image', {
+        detector: 'figure-gap', enforced: false, tells, ...detail,
         requestId: this.requestCount
       });
     }
