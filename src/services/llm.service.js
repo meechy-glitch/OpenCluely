@@ -273,6 +273,25 @@ class LLMService {
   // naive tell A fire on 18 transcripts that had lost nothing.
   FIGURE_ATTRIBUTION = /\b(taken from|courtesy of|source:|wikipedia|wikimedia|public domain|cc by)\b/i;
 
+  // Minimum transcript length below which a signature-but-no-examples transcript is
+  // treated as collapsed (tell D). See the tell D comment for how this was chosen.
+  CONTENT_COLLAPSE_MIN_CHARS = 300;
+
+  // Which detector family each tell belongs to. content-collapse is NOT a figure
+  // problem and must not be logged under figure-gap: it fires identically on a page
+  // with no image, and conflating them would corrupt figure-gap's precision data.
+  TELL_FAMILY = {
+    'figure-referenced-not-described': 'figure-gap',
+    'input-refers-to-figure': 'figure-gap',
+    'example-missing-parameter': 'figure-gap',
+    'content-collapse': 'content-collapse'
+  };
+
+  DETECTOR_MESSAGE = {
+    'figure-gap': 'Stage 1: transcript may be missing content shown in the image',
+    'content-collapse': 'Stage 1: transcript has a solution signature but no example data — the problem statement may have collapsed'
+  };
+
   detectPossibleMissingContent(text) {
     const tells = [];
     if (!text) return { tells, detail: {} };
@@ -320,6 +339,34 @@ class LLMService {
         detail.signature = `${sig.name}(${sig.params.join(', ')})`;
         detail.perExampleCoverage = coverage.map((c) => `${c}/${sig.params.length}`).join(' ');
       }
+    }
+
+    // TELL D — "content-collapse" (sub-risk 1c, found live 2026-09-22 on LC 68 S4).
+    // NOT a figure problem, and deliberately a separate detector family: it would
+    // fire identically on a page with no image at all.
+    //
+    // A transcript that parsed a solution signature but yielded ZERO Input regions is
+    // self-contradictory — it transcribed the code pane and essentially nothing else.
+    // Tells A-C every one require inputLines.length > 0 to even run, so S4 (finish
+    // "stop", 32 tokens, 109 chars, entire statement/examples/constraints gone) was a
+    // clean pass: {"tells": [], "detail": {}}.
+    //
+    // The length floor is a SECOND, INDEPENDENT condition, and it is NOT validated by
+    // the 2026-09-22 corpus: there `inputLines.length === 0` alone already separated S4
+    // from all 9 real transcripts, so every floor from 150 to 1500 scored 0 false
+    // positives and the floor never decided anything. It was validated adversarially
+    // instead (RULE A2) — a REAL LC 68 transcript with its `Input:` markers relabelled,
+    // so content is fully present but regions are 0 (2126 chars), stays silent at 300
+    // and FALSE-POSITIVES at 3000. 300 sits 2.75x above the known failure (109 chars)
+    // and 3.3x below the shortest real transcript observed (989 chars).
+    if (sig && inputLines.length === 0 && text.length < this.CONTENT_COLLAPSE_MIN_CHARS) {
+      tells.push('content-collapse');
+      detail.collapse = {
+        chars: text.length,
+        floor: this.CONTENT_COLLAPSE_MIN_CHARS,
+        signature: `${sig.name}(${sig.params.join(', ')})`,
+        inputRegions: 0
+      };
     }
     return { tells, detail };
   }
@@ -474,16 +521,30 @@ class LLMService {
       });
     }
 
-    // Passive "figure-gap" signal. Logged only — never blocks, never edits the
-    // transcript. Every screenshot solve and every harness category run emits a
-    // data point automatically, so precision accrues without anyone remembering
-    // to look. See detectPossibleMissingContent.
+    // Passive signals. Logged only — never block, never edit the transcript. Every
+    // screenshot solve and every harness category run emits a data point automatically,
+    // so precision accrues without anyone remembering to look.
+    //
+    // TWO families, logged as SEPARATE lines under their own detector names:
+    //   figure-gap       — tells A/B/C, about content shown in an IMAGE
+    //   content-collapse — tell D, sub-risk 1c; not a figure problem at all
+    // Keeping them apart matters: lumping tell D under figure-gap would silently
+    // corrupt figure-gap's accumulating precision data with non-figure cases.
+    // See detectPossibleMissingContent.
     const { tells, detail } = this.detectPossibleMissingContent(filtered);
     if (tells.length > 0) {
-      logger.info('Stage 1: transcript may be missing content shown in the image', {
-        detector: 'figure-gap', enforced: false, tells, ...detail,
-        requestId: this.requestCount
-      });
+      const byFamily = new Map();
+      for (const tell of tells) {
+        const family = this.TELL_FAMILY[tell] || 'figure-gap';
+        if (!byFamily.has(family)) byFamily.set(family, []);
+        byFamily.get(family).push(tell);
+      }
+      for (const [detector, familyTells] of byFamily) {
+        logger.info(this.DETECTOR_MESSAGE[detector], {
+          detector, enforced: false, tells: familyTells, ...detail,
+          requestId: this.requestCount
+        });
+      }
     }
 
     return filtered;
