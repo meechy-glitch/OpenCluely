@@ -10,6 +10,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   startSpeechRecognition: () => ipcRenderer.invoke('start-speech-recognition'),
   stopSpeechRecognition: () => ipcRenderer.invoke('stop-speech-recognition'),
   getSpeechAvailability: () => ipcRenderer.invoke('get-speech-availability'),
+  getSpeechStatus: () => ipcRenderer.invoke('get-speech-status'),
 
   // System-audio (loopback) capture — renderer VAD ships each utterance WAV to main
   sendSystemAudioUtterance: (wavArrayBuffer) => ipcRenderer.invoke('system-audio-utterance', wavArrayBuffer),

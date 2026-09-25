@@ -437,6 +437,9 @@ class ApplicationController {
       return speechService.isAvailable ? speechService.isAvailable() : false;
     });
 
+    // Read-only: lets a (re)loaded window show the real capture state.
+    ipcMain.handle("get-speech-status", () => speechService.getStatus());
+
     ipcMain.handle("start-speech-recognition", () => {
       this.startSpeechCapture();
       return speechService.getStatus();

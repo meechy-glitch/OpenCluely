@@ -1017,6 +1017,7 @@
       }
 
       let isRecording = false;
+      let recordingEventSeen = false;
       let isInteractive = true;
       let listeningStartTime = null;
       let listeningTimer = null;
@@ -1191,9 +1192,25 @@
         });
       }
 
+      // Seed the indicator from the service on (re)load: the recording events
+      // only cover changes after this window existed, so a reload mid-session
+      // showed "not recording" while capture was live. A recording event that
+      // arrives while the query is in flight is newer, so it wins.
+      async function syncRecordingState() {
+        try {
+          if (!whysperAPI || !whysperAPI.getSpeechStatus) return;
+          const status = await whysperAPI.getSpeechStatus();
+          if (recordingEventSeen || !status) return;
+          if (status.isRecording) handleRecordingStarted();
+        } catch (e) {
+          console.warn('Failed to read recording state', e);
+        }
+      }
+
       // Initialize availability and history
       loadHistory();
       initSpeechAvailability();
+      syncRecordingState();
 
       // Basic message function with markdown support for assistant messages
       function addMessage(text, type = 'user', skipPersist = false) {
@@ -1334,6 +1351,7 @@
       // Recording Event Handlers
       function handleRecordingStarted() {
         isRecording = true;
+        recordingEventSeen = true;
 
         if (recordingIndicator) {
           recordingIndicator.style.display = 'block';
@@ -1347,6 +1365,7 @@
 
       function handleRecordingStopped() {
         isRecording = false;
+        recordingEventSeen = true;
 
         if (recordingIndicator) {
           recordingIndicator.style.display = 'none';
@@ -1561,9 +1580,12 @@
             addMessage(data.status, 'system');
 
             // Check stop first: the service's "Recording stopped" status also
-            // contains "Recording", which flipped the indicator back on.
+            // contains "Recording", which flipped the indicator back on. Nothing
+            // to do for it: the service always emits 'recording-stopped' just
+            // before this status, and that handler already reset the UI and
+            // posted "Stopped Listening".
             if (data.status.includes('stopped') || data.status.includes('ended')) {
-              handleRecordingStopped();
+              // handled by onRecordingStopped
             } else if (data.status.includes('started') || data.status.includes('Recording')) {
               handleRecordingStarted();
             }
