@@ -1022,6 +1022,69 @@
       let listeningTimer = null;
       let speechAvailable = false;
 
+      // Auto-scroll pause: while the mouse is over a past response, or text in
+      // the chat is selected, new content still renders but the view holds
+      // still. The most recent scroll that was skipped is replayed (smoothly)
+      // once both clear. The resume is debounced so crossing the 6px gap
+      // between two responses, or brushing past one, doesn't scroll.
+      const RESPONSE_SELECTOR = '.message.assistant:not(.thinking)';
+      const AUTO_SCROLL_RESUME_DELAY_MS = 250;
+      let autoScrollPaused = false;
+      let hoveredResponse = null;
+      let chatSelectionActive = false;
+      let pendingAutoScroll = null;
+      let autoScrollResumeTimer = null;
+
+      function autoScroll(scrollFn) {
+        if (autoScrollPaused) {
+          pendingAutoScroll = scrollFn;
+          return;
+        }
+        scrollFn(false);
+      }
+
+      function scrollChatToBottom(smooth) {
+        if (smooth) {
+          chatMessages.scrollTo({ top: chatMessages.scrollHeight, behavior: 'smooth' });
+        } else {
+          chatMessages.scrollTop = chatMessages.scrollHeight;
+        }
+      }
+
+      function updateAutoScrollPause() {
+        clearTimeout(autoScrollResumeTimer);
+        if (hoveredResponse || chatSelectionActive) {
+          autoScrollPaused = true;
+          return;
+        }
+        if (!autoScrollPaused) return;
+        autoScrollResumeTimer = setTimeout(() => {
+          autoScrollPaused = false;
+          const scrollFn = pendingAutoScroll;
+          pendingAutoScroll = null;
+          if (scrollFn) scrollFn(true);
+        }, AUTO_SCROLL_RESUME_DELAY_MS);
+      }
+
+      if (chatMessages) {
+        // Delegated: responses are appended dynamically. Leaving the window
+        // fires mouseout with relatedTarget null, which clears the hover.
+        chatMessages.addEventListener('mouseover', (e) => {
+          hoveredResponse = e.target.closest(RESPONSE_SELECTOR);
+          updateAutoScrollPause();
+        });
+        chatMessages.addEventListener('mouseout', (e) => {
+          const to = e.relatedTarget;
+          hoveredResponse = (to && chatMessages.contains(to)) ? to.closest(RESPONSE_SELECTOR) : null;
+          updateAutoScrollPause();
+        });
+        document.addEventListener('selectionchange', () => {
+          const sel = window.getSelection();
+          chatSelectionActive = !!(sel && !sel.isCollapsed && sel.containsNode(chatMessages, true));
+          updateAutoScrollPause();
+        });
+      }
+
       // Chat persistence and deduplication
       const CHAT_HISTORY_KEY = 'opencluely_chat_history_v1';
       let chatHistory = [];
@@ -1079,6 +1142,10 @@
         saveHistory();
         // Clear DOM
         if (chatMessages) chatMessages.innerHTML = '';
+        // The hovered response (if any) was just removed without a mouseout.
+        hoveredResponse = null;
+        pendingAutoScroll = null;
+        updateAutoScrollPause();
       }
 
       function applyMicVisibility() {
@@ -1158,7 +1225,7 @@
         chatMessages.appendChild(messageDiv);
         // Only auto-scroll for non-assistant messages; assistant scroll is handled by renderAssistantResponse
         if (type !== 'assistant') {
-          chatMessages.scrollTop = chatMessages.scrollHeight;
+          autoScroll(scrollChatToBottom);
         }
 
         if (!skipPersist) {
@@ -1207,7 +1274,7 @@
         thinkingDiv.appendChild(textDiv);
 
         chatMessages.appendChild(thinkingDiv);
-        chatMessages.scrollTop = chatMessages.scrollHeight;
+        autoScroll(scrollChatToBottom);
       }
 
       // Hide thinking indicator
@@ -1463,8 +1530,9 @@
 
         // After all content is rendered, scroll to the FIRST element of the response
         if (firstElement) {
+          const target = firstElement;
           setTimeout(() => {
-            firstElement.scrollIntoView({ behavior: 'smooth', block: 'start' });
+            autoScroll(() => target.scrollIntoView({ behavior: 'smooth', block: 'start' }));
           }, 80);
         }
       }
