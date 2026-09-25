@@ -15,6 +15,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   sendSystemAudioUtterance: (wavArrayBuffer) => ipcRenderer.invoke('system-audio-utterance', wavArrayBuffer),
   systemCaptureStarted: () => ipcRenderer.send('system-capture-started'),
   systemCaptureFailed: (reason) => ipcRenderer.send('system-capture-failed', reason),
+  systemCaptureEnded: () => ipcRenderer.send('system-capture-ended'),
   onStartSystemCapture: (callback) => ipcRenderer.on('start-system-capture', () => callback()),
   onStopSystemCapture: (callback) => ipcRenderer.on('stop-system-capture', () => callback()),
   // Diagnostics: forward renderer capture logs into the main winston log (file +

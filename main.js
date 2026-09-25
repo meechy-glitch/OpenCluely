@@ -302,6 +302,12 @@ class ApplicationController {
       });
     });
 
+    // A stop (mic button, Alt+R) during a system-audio session: the capture
+    // itself lives in the main-window renderer, so tell it to tear down.
+    speechService.on("system-capture-stop", () => {
+      this._sendToMainWindow("stop-system-capture");
+    });
+
     speechService.on("recording-stopped", () => {
       BrowserWindow.getAllWindows().forEach((window) => {
         window.webContents.send("recording-stopped");
@@ -432,7 +438,7 @@ class ApplicationController {
     });
 
     ipcMain.handle("start-speech-recognition", () => {
-      speechService.startRecording();
+      this.startSpeechCapture();
       return speechService.getStatus();
     });
 
@@ -443,7 +449,7 @@ class ApplicationController {
 
     // Also handle direct send events for fallback
     ipcMain.on("start-speech-recognition", () => {
-      speechService.startRecording();
+      this.startSpeechCapture();
     });
 
     ipcMain.on("stop-speech-recognition", () => {
@@ -497,6 +503,14 @@ class ApplicationController {
         status: "System audio active (interviewer only)",
         available: true,
       });
+    });
+
+    // The OS ended the loopback track (e.g. sharing stopped from the system UI).
+    // The renderer has already torn down its capture; end the session so status
+    // and the UI stop reporting "recording".
+    ipcMain.on("system-capture-ended", () => {
+      logger.warn("System-audio capture ended by the OS");
+      speechService.stopSystemSession();
     });
 
     // Renderer couldn't start loopback (permission denied / unavailable). Never
@@ -860,7 +874,7 @@ class ApplicationController {
         }
       } else {
         try {
-          speechService.startRecording();
+          this.startSpeechCapture();
           if (typeof windowManager.showChatWindow === 'function') {
             windowManager.showChatWindow();
           }
@@ -896,6 +910,17 @@ class ApplicationController {
       this._sendToMainWindow("stop-system-capture");
       try { speechService.stopSystemSession(); } catch (_) {}
       config.set("speech.audioSource", "mic");
+      speechService.startRecording();
+    }
+  }
+
+  // User-initiated start (mic button, Alt+R): restart whichever source is
+  // selected. startRecording() alone always meant sox, so restarting after a
+  // stop in system mode would have recorded the mic instead of the loopback.
+  startSpeechCapture() {
+    if (this.audioSource === "system") {
+      this.setAudioSourceMode("system");
+    } else {
       speechService.startRecording();
     }
   }

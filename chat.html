@@ -1560,10 +1560,12 @@
           if (data && data.status) {
             addMessage(data.status, 'system');
 
-            if (data.status.includes('started') || data.status.includes('Recording')) {
-              handleRecordingStarted();
-            } else if (data.status.includes('stopped') || data.status.includes('ended')) {
+            // Check stop first: the service's "Recording stopped" status also
+            // contains "Recording", which flipped the indicator back on.
+            if (data.status.includes('stopped') || data.status.includes('ended')) {
               handleRecordingStopped();
+            } else if (data.status.includes('started') || data.status.includes('Recording')) {
+              handleRecordingStarted();
             }
           }
         });

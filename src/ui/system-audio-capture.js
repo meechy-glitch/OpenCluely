@@ -189,7 +189,12 @@
       srcNode.connect(proc); proc.connect(muteNode); muteNode.connect(ctx.destination);
 
       // If the user stops sharing from the OS UI, treat it as a capture end.
-      at[0].addEventListener('ended', () => { warn('loopback track ended'); stopCapture(); });
+      // Tell main too, so the session ends and the UI stops showing "recording".
+      at[0].addEventListener('ended', () => {
+        warn('loopback track ended');
+        stopCapture();
+        try { api.systemCaptureEnded(); } catch (_) {}
+      });
 
       ok = true;
       sysLog('info', 'capturing system audio', { sampleRate: ctx.sampleRate });

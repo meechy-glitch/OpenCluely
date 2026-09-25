@@ -20,6 +20,7 @@ class SpeechService extends EventEmitter {
     super();
     this.worker = null;
     this.isRecording = false;
+    this._systemSessionActive = false;
     this.available = false;
     this._workerReady = false;
     this._pendingStatusCallbacks = [];
@@ -253,6 +254,17 @@ class SpeechService extends EventEmitter {
   stopRecording() {
     // An explicit stop clears any crash-resume intent (AUDIT M6).
     this._wantRecording = false;
+    // In system mode the worker's own isRecording is false (it only gates the
+    // sox loop), so a plain 'stop' was ignored and loopback kept running. This
+    // service owns whether a system session is live: end it and have main stop
+    // the renderer's capture. 'stop' is still sent, as before, in case sox is
+    // also running; the worker ignores it otherwise.
+    if (this._systemSessionActive) {
+      this.stopSystemSession();
+      this.emit('system-capture-stop');
+      this._sendToWorker({ type: 'stop' });
+      return;
+    }
     if (!this.isRecording) return;
     this._sendToWorker({ type: 'stop' });
   }
@@ -267,11 +279,18 @@ class SpeechService extends EventEmitter {
       this.emit('error', 'Speech service not initialized');
       return;
     }
+    this._systemSessionActive = true;
     this._sendToWorker({ type: 'system-start' });
   }
 
   stopSystemSession() {
     this._wantRecording = false;
+    if (!this._systemSessionActive) return;
+    this._systemSessionActive = false;
+    // Nothing runs in the worker for this session, so clear the mirror now
+    // rather than waiting on its 'recording-stopped' ack (which still drives
+    // the UI event).
+    this.isRecording = false;
     this._sendToWorker({ type: 'system-stop' });
   }
 
